@@ -9,6 +9,7 @@ import { createSharedUniforms, createFloorMaterial, createWallMaterial } from '.
 import { loadSet } from './scene/textures';
 import { createSky } from './scene/sky';
 import { createDust } from './scene/dust';
+import { createBeamSand } from './scene/beamSand';
 import { CanyonPipeline, SUN_LAYER } from './render/pipeline';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -112,6 +113,9 @@ function boot() {
   const dust = createDust(canyon, shared, QUALITY.high.dust);
   scene.add(dust.points);
   dust.setCount(QUALITY[quality].dust);
+  const beamSand = createBeamSand(shared, QUALITY.high.beamSand);
+  scene.add(beamSand.points);
+  beamSand.setCount(QUALITY[quality].beamSand);
 
   // Warm pools of bounce light where beams land on the sand.
   const poolLights = Array.from({ length: 5 }, () => {
@@ -169,6 +173,12 @@ function boot() {
       l.color.copy(sunColor).multiply(new THREE.Color(1.0, 0.62, 0.36));
       l.intensity = sunIrr * Math.min(1.4, 0.35 + (s.end - s.start) * 0.4) * 0.9;
     });
+    // Falling sand rides the widest beams, from the floor up to the crack.
+    beamSand.setColumns(ranked.slice(0, 4).map(s => {
+      const floor = canyon.floorY(s.z);
+      const len = (canyon.height - floor) / Math.max(sunDir.y, 0.2);
+      return { start: new THREE.Vector3(s.x, floor + 0.05, s.z), length: len, width: 0.22 + Math.min(s.end - s.start, 1.5) * 0.25 };
+    }));
     $('time-out').textContent = `${formatHour(hour)} · ${phaseName(hour)}`;
     $('clock').textContent = formatHour(hour);
     nextBeam.disabled = prevBeam.disabled = spots.length === 0;
@@ -180,6 +190,7 @@ function boot() {
     shared.uWind.value = v;
     pipeline.volumeUniforms.uDensity.value = (0.24 + v * 0.36) * beamDust;
     dust.material.uniforms.uBright.value = 0.6 + v * 0.8;
+    beamSand.material.uniforms.uBright.value = 0.5 + v * 0.9;
     audio.setWind(v);
     $('wind-out').textContent = v < 0.08 ? 'Still' : v < 0.4 ? 'Breeze' : v < 0.75 ? 'Gusty' : 'Strong';
   }
@@ -211,9 +222,10 @@ function boot() {
     rig.reducedMotion = reduceQuery.matches;
     if (reduceQuery.matches) rig.tour = false;
     dust.material.uniforms.uMotion.value = reduceQuery.matches ? 0.3 : 1;
+    beamSand.material.uniforms.uMotion.value = reduceQuery.matches ? 0.3 : 1;
     syncTour();
   });
-  if (reduceQuery.matches) dust.material.uniforms.uMotion.value = 0.3;
+  if (reduceQuery.matches) { dust.material.uniforms.uMotion.value = 0.3; beamSand.material.uniforms.uMotion.value = 0.3; }
   syncTour();
 
   timeInput.addEventListener('input', updateLight);
@@ -251,6 +263,7 @@ function boot() {
     document.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach(o => o.setAttribute('aria-pressed', String(o.dataset.quality === q)));
     buildGeometry();
     dust.setCount(QUALITY[q].dust);
+    beamSand.setCount(QUALITY[q].beamSand);
     pipeline.setOptions({ ...QUALITY[q], samples: q === 'low' ? 0 : 4 });
     resize();
     sunDirty = true;
@@ -279,6 +292,7 @@ function boot() {
     camera.updateProjectionMatrix();
     pipeline.setSize(w, h);
     dust.material.uniforms.uViewportH.value = h * renderer.getPixelRatio();
+    beamSand.material.uniforms.uViewport.value.set(w * renderer.getPixelRatio(), h * renderer.getPixelRatio());
   }
   new ResizeObserver(resize).observe(host);
   window.addEventListener('resize', resize);

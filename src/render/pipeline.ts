@@ -27,9 +27,14 @@ const VOLUME_FRAG = /* glsl */ `
   ${SUN_SHADOW_GLSL}
   float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
   float dust(vec3 p) {
+    // Slow billows of suspended dust drifting down-canyon with the wind.
     vec3 q = p * vec3(0.32, 0.45, 0.2) + vec3(0.0, uTime * 0.03, -uTime * (0.05 + uWind * 0.55));
     float n = vnoise(q) * 0.65 + vnoise(q * 2.7 + 7.0) * 0.35;
-    float d = 0.06 + 1.9 * smoothstep(0.42, 0.88, n);
+    float d = 0.05 + 1.6 * smoothstep(0.45, 0.9, n);
+    // Curtains of falling sand: thin, vertically stretched wisps that slide downwards.
+    vec3 c = vec3(p.x * 2.6, p.y * 0.35 + uTime * 0.55, p.z * 2.6 - uTime * uWind * 0.8);
+    float wisp = vnoise(c) * 0.6 + vnoise(c * vec3(2.1, 1.3, 2.1) + 3.7) * 0.4;
+    d += 1.3 * smoothstep(0.55, 0.95, wisp) * (0.4 + uWind);
     d *= 0.55 + 0.45 * exp(-max(p.y, 0.0) / 7.0);
     // Dust hangs in the still air of the slot, thinning towards the rim.
     return d * (1.0 - smoothstep(uRimY - 9.0, uRimY - 1.0, p.y));
@@ -269,10 +274,8 @@ export class CanyonPipeline {
       this.blur.render(r);
       // Second pass at a wider footprint hides the per-pixel ray jitter.
       bu.tInput.value = this.blurTarget.texture;
-      bu.uTexel.value.multiplyScalar(2);
       r.setRenderTarget(this.volumeTarget);
       this.blur.render(r);
-      bu.uTexel.value.multiplyScalar(0.5);
     }
 
     const c = (this.composite.material as THREE.ShaderMaterial).uniforms;

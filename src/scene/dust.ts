@@ -76,7 +76,7 @@ export function createDust(canyon: Canyon, shared: SharedUniforms, maxCount = 16
         gl_Position = projectionMatrix * mv;
         float worldSize = 0.0025 + aSeed.w * aSeed.w * 0.006;
         float px = worldSize * uViewportH * projectionMatrix[1][1] * 0.5 / max(-mv.z, 0.05);
-        gl_PointSize = clamp(px, 1.0, 6.0);
+        gl_PointSize = clamp(px * 2.5, 2.0, 10.0);
         // Sub-pixel grains keep their energy instead of popping.
         vAlpha = clamp(px * px, 0.0, 1.0) * smoothstep(0.15, 0.6, -mv.z) * (1.0 - smoothstep(30.0, 55.0, -mv.z));
       }`,
@@ -90,8 +90,8 @@ export function createDust(canyon: Canyon, shared: SharedUniforms, maxCount = 16
         vec2 c = gl_PointCoord - 0.5;
         float r = dot(c, c);
         if (r > 0.25) discard;
-        float soft = 1.0 - r * 4.0;
-        vec3 col = uSunColor * vLight * 6.0 + uBounceDeep * uBounce * 0.004;
+        float soft = exp(-r * 14.0);
+        vec3 col = uSunColor * vec3(1.0, 0.82, 0.64) * vLight * 2.6 + uBounceDeep * uBounce * 0.003;
         gl_FragColor = vec4(col * soft * vAlpha * uBright, 1.0);
       }`,
   });

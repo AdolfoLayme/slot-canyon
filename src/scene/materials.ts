@@ -180,19 +180,21 @@ export function createFloorMaterial(sand: PbrSet, shared: SharedUniforms): THREE
         vec3 sd = texture2D(tSDiff, suv).rgb;
         vec3 sAvg = textureLod(tSDiff, vec2(0.5), 12.0).rgb;
         vec3 detail = clamp(sd / max(sAvg, vec3(0.02)), 0.4, 1.8);
-        // Wind ripples: crests run across the slot, migrating slowly down-wind.
-        float warp = fbm3(vec3(vWorld.xz * 0.3, 1.0)) * 2.0;
-        float ph = vWorld.z * 6.3 + warp * 4.0 + sin(vWorld.x * 1.7 + vWorld.z * 0.2) * 0.8 - uTime * uWind * 0.35;
+        // Wind ripples: crests about 12 cm apart run across the slot and migrate
+        // slowly down-wind. They fade out before they would alias at a distance.
+        float warp = fbm3(vec3(vWorld.xz * 0.6, 1.0)) * 1.6;
+        float ph = vWorld.z * 52.0 + warp * 9.0 + sin(vWorld.x * 3.1 + vWorld.z * 0.7) * 1.5 - uTime * uWind * 0.6;
+        float ripAA = 1.0 - smoothstep(0.8, 2.2, fwidth(ph));
         float saw = fract(ph / 6.2831);
         float rip = saw < 0.72 ? saw / 0.72 : (1.0 - saw) / 0.28; // gentle stoss, steep lee
-        float dRip = (saw < 0.72 ? 1.0 / 0.72 : -1.0 / 0.28) * 6.3 / 6.2831;
-        float ripAmp = 0.5 + 0.5 * vnoise(vec3(vWorld.xz * 0.4, 9.0));
+        float dRip = (saw < 0.72 ? 1.0 / 0.72 : -1.0 / 0.28) * 52.0 / 6.2831;
+        float ripAmp = (0.35 + 0.65 * vnoise(vec3(vWorld.xz * 0.5, 9.0))) * ripAA;
         // Fine sand streaming along the floor in gusts.
         float flow = fbm3(vec3(vWorld.x * 1.6, vWorld.z * 0.22 - uTime * uWind * 1.1, uTime * 0.07));
         float streak = smoothstep(0.52, 0.78, flow) * smoothstep(0.02, 0.4, uWind);
         vec3 sandCol = vec3(0.62, 0.33, 0.17) * (0.92 + 0.16 * vnoise(vec3(vWorld.xz * 0.15, 2.0)));
         vec3 albedo = sandCol * mix(vec3(dot(detail, vec3(0.3, 0.5, 0.2))), detail, 0.5);
-        albedo *= 0.9 + 0.12 * rip * ripAmp;
+        albedo *= 1.0 + 0.05 * (rip - 0.5) * ripAmp;
         albedo = mix(albedo, albedo * vec3(1.22, 1.14, 1.06), streak * 0.85);
         diffuseColor.rgb = albedo;
         vec3 armS = texture2D(tSArm, suv).rgb;
@@ -200,7 +202,7 @@ export function createFloorMaterial(sand: PbrSet, shared: SharedUniforms): THREE
         float surfAO = mix(1.0, armS.r, 0.7);
         vec3 surfNt = texture2D(tSNor, suv).xyz * 2.0 - 1.0;
         surfNt.xy *= 0.9;
-        surfNt.y -= dRip * 0.12 * ripAmp;
+        surfNt.y -= dRip * 0.0035 * ripAmp;
         surfNt = normalize(surfNt);`);
     lightingChunks(shader);
     mat.userData.shader = shader;

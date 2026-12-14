@@ -13,9 +13,10 @@ A walkable, real-time 3D slot canyon in the browser: curved, wind-carved Navajo-
 - **Light** from a real sun model (latitude 36.9° N near Page, Arizona, early summer) with air-mass reddening. The sun renders its own depth map of the canyon, which drives:
   - surface shadows (12-tap PCF),
   - a raymarched volumetric pass (half or third resolution, jittered and blurred) with forward-scattering dust,
-  - GPU dust particles that brighten only inside beams.
+  - GPU dust particles that brighten only inside beams,
+  - falling sand grains placed in each beam column: fine, mostly faint motes with a few glints, a short motion streak, small eddies and soft out-of-focus grains near the camera.
 - **Bounce light** modelled per vertex: a sky view factor computed from each cross-section, warm first-bounce light near the rim that deepens to red with depth, weighted by how much a surface faces the crack. Warm point lights sit where beams land on the sand.
-- **Custom shaders**: strata colour and lamination blending on the walls, wind ripples and streaming sand on the floor, volumetric shafts, an HDR sky, ACES (default) or AgX tone mapping and a gentle, clamped bloom.
+- **Custom shaders**: strata colour and lamination blending on the walls, wind ripples about 12 cm apart and streaming sand on the floor, volumetric shafts with drifting dust billows and thin curtains of falling sand, an HDR sky, ACES (default) or AgX tone mapping and a gentle, clamped bloom.
 - **Interaction**: walk the path (drag to look, scroll / W S / arrow keys, path slider, jump to the previous or next sunbeam) or orbit a point on it; every move is eased. Time-of-day slider from 6:36 to 18:36, wind/dust slider, Low / Med / High quality with a live FPS readout, optional auto tour.
 - **Sound** generated with Web Audio (gusting band-passed noise, a low rumble, a faint whistle, a short slot-canyon echo). Nothing is created until you press **Sound**.
 - **Robustness**: WebGL 2 check with a readable fallback, `prefers-reduced-motion` turns off the auto tour and slows the dust, phones start on Low with a collapsible panel and no page overflow at 390 px, and resizing or moving between screens updates the pixel ratio.

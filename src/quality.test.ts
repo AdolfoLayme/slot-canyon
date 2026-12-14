@@ -7,6 +7,7 @@ describe('quality presets', () => {
     for (let i = 1; i < order.length; i++) {
       expect(order[i].volumeSteps).toBeGreaterThan(order[i - 1].volumeSteps);
       expect(order[i].dust).toBeGreaterThan(order[i - 1].dust);
+      expect(order[i].beamSand).toBeGreaterThan(order[i - 1].beamSand);
       expect(order[i].shadow[1]).toBeGreaterThan(order[i - 1].shadow[1]);
       expect(order[i].maxPixelRatio).toBeGreaterThanOrEqual(order[i - 1].maxPixelRatio);
     }
