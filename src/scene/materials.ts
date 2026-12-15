@@ -34,6 +34,8 @@ export interface SharedUniforms {
   uCamPos: { value: THREE.Vector3 };
   /** Distance over which GPU displacement fades out (start, end). */
   uDispFade: { value: THREE.Vector2 };
+  /** Surface of the lake beyond the mouth (for the high-water band on the rock). */
+  uLakeY: { value: number };
 }
 
 export function createSharedUniforms(rimY: number, length: number): SharedUniforms {
@@ -62,6 +64,7 @@ export function createSharedUniforms(rimY: number, length: number): SharedUnifor
     uLength: { value: length },
     uCamPos: { value: new THREE.Vector3() },
     uDispFade: { value: new THREE.Vector2(14, 24) },
+    uLakeY: { value: -100 },
   };
 }
 
@@ -175,6 +178,8 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
       ${STRATA_GLSL}
       uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tDisp;
       uniform float uDispScale;
+      uniform float uLength;
+      uniform float uLakeY;
       uniform float uNormalScale;
       varying float vStrata;
       varying float vGroove;
@@ -210,6 +215,13 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
         albedo *= mix(vec3(1.0), vec3(0.8, 0.7, 0.68), vGroove * 0.5);
         albedo = mix(albedo, albedo * vec3(1.15, 1.08, 1.02), (1.0 - smoothstep(0.3, 2.5, p.y)) * 0.5);
         albedo *= pow(clamp(lumD, 0.3, 2.0), 0.3) * mix(vec3(1.0), detail / max(lumD, 0.05), 0.3);
+        // Towards the lake the rock weathers like the cliffs outside: fainter
+        // bedding and the pale band left by the lake's high water.
+        float outside = smoothstep(uLength - 9.0, uLength, p.z);
+        albedo = mix(albedo, mix(albedo, vec3(0.52, 0.32, 0.21) * mix(vec3(1.0), detail, 0.5), 0.5), outside);
+        float above = p.y - uLakeY;
+        float band = smoothstep(0.3, 0.7, above) * (1.0 - smoothstep(13.0, 14.0 + 4.0 * warp, above));
+        albedo = mix(albedo, vec3(0.64, 0.55, 0.45) * mix(vec3(1.0), detail, 0.5), band * outside * 0.9);
         albedo = clamp(albedo, 0.0, 0.85);
 
         vec3 nA = triNormal(tANor, pa, Ng, uNormalScale);

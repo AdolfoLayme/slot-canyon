@@ -10,6 +10,7 @@ import { bakeBlend, loadBake } from './light/bake';
 import { createSharedUniforms, createFloorMaterial, createSkyMaterial, createWallMaterial } from './scene/materials';
 import { loadSet } from './scene/textures';
 import { Terrain } from './scene/terrain';
+import { LakeScene } from './scene/lake';
 import { createDust } from './scene/dust';
 import { chooseSources, createSandStreams } from './scene/sandStreams';
 import { CanyonPipeline } from './render/pipeline';
@@ -83,6 +84,11 @@ async function boot() {
     }
   }
 
+  // Where the slot opens out: beach, sandstone cove and a clear lake.
+  const lakeScene = new LakeScene(canyon, wallA, sandSet, shared);
+  scene.add(lakeScene.basin);
+  shared.uLakeY.value = lakeScene.lake.waterY;
+
   const dust = createDust(canyon, shared, QUALITY.high.dust);
   scene.add(dust.points);
   dust.setCount(QUALITY[quality].dust);
@@ -92,6 +98,8 @@ async function boot() {
   const particles = [dust, sand];
 
   const pipeline = new CanyonPipeline(renderer, shared, { ...QUALITY[quality], samples: 4 });
+  pipeline.water = { scene: lakeScene.waterScene, material: lakeScene.waterMaterial, y: lakeScene.lake.waterY };
+  pipeline.hideInReflection = [dust.points, sand.points];
 
   // --- light -------------------------------------------------------------
   const timeInput = $<HTMLInputElement>('time'), windInput = $<HTMLInputElement>('wind'), pathInput = $<HTMLInputElement>('path');
@@ -125,6 +133,7 @@ async function boot() {
     for (const p of particles) p.material.uniforms.uAmbient.value.copy(amb).multiplyScalar(0.5);
     updateWind();
 
+    lakeScene.setSun(sun.direction);
     spots = canyon.beamSpots(sun.direction, 0.5);
     placeStreams();
     $('time-out').textContent = `${formatHour(hour)} · ${phaseName(hour)}`;
@@ -154,7 +163,8 @@ async function boot() {
   }
 
   // --- camera + input -----------------------------------------------------
-  const rig = new CameraRig(camera, canyon, reduceQuery.matches);
+  const lake = lakeScene.lake;
+  const rig = new CameraRig(camera, canyon, reduceQuery.matches, lake.walk(canyon.walkEnd + 1), (x, z) => lake.heightAt(x, z));
   rig.attach(renderer.domElement);
   rig.onMove = s => { pathInput.value = String(Math.round((s / rig.length) * 1000)); };
   const initialZ = Number(params.get('z'));
@@ -269,7 +279,8 @@ async function boot() {
     const p = camera.position;
     for (let t = 0.3; t < 40; t *= 1.08) {
       const x = p.x + fwd.x * t, y = p.y + fwd.y * t, z = p.z + fwd.z * t;
-      if (y > canyon.height || z < 0 || z > canyon.length) return Math.max(t, 3);
+      if (z > canyon.length) return Math.max(t, 60);
+      if (y > canyon.height || z < 0) return Math.max(t, 3);
       if (y < canyon.floorY(z)) return t;
       const b = canyon.bounds(z, y);
       if (x < b.left || x > b.right) return t;
@@ -350,6 +361,10 @@ async function boot() {
       p.material.uniforms.uFocus.value = pipeline.focus;
       p.material.uniforms.uAperture.value = pipeline.cocPixels(camera);
     }
+    // The water pass (and its mirrored view) only runs with the lake in sight.
+    pipeline.waterActive = lakeScene.ready && camera.position.z > canyon.length - 45;
+    // Out in open daylight a photographer would open up a stop or so over the slot's metering.
+    pipeline.exposureComp = 1.2 * THREE.MathUtils.smoothstep(camera.position.z, canyon.length - 10, canyon.length + 4);
     pipeline.render(scene, camera, dt);
     rendered++;
     if (rendered === 3) loading.classList.add('done');
@@ -377,6 +392,7 @@ async function boot() {
       spots: () => spots,
       canyon,
       terrain,
+      lake: lakeScene,
       renderer,
       shared,
       pipeline,

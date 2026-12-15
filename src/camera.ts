@@ -38,8 +38,13 @@ export class CameraRig {
   private readonly tangent = new THREE.Vector3();
   private readonly look = new THREE.Vector3();
 
-  constructor(private readonly camera: THREE.PerspectiveCamera, private readonly canyon: Canyon, public reducedMotion: boolean) {
-    const pts = canyon.path(1).map(([x, y, z]) => new THREE.Vector3(x, y, z));
+  /**
+   * `extra` continues the walk past the end of the slot (out onto the beach);
+   * `groundAt` is the ground height there, for the orbit camera.
+   */
+  constructor(private readonly camera: THREE.PerspectiveCamera, private readonly canyon: Canyon, public reducedMotion: boolean,
+    extra: number[][] = [], private readonly groundAt?: (x: number, z: number) => number) {
+    const pts = [...canyon.path(1), ...extra].map(([x, y, z]) => new THREE.Vector3(x, y, z));
     this.curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
     this.curve.arcLengthDivisions = 600;
     this.length = this.curve.getLength();
@@ -177,7 +182,10 @@ export class CameraRig {
     if (this.mode === 'walk') {
       cam.position.copy(p);
       const h = heading + this.yaw;
-      this.look.set(Math.sin(h) * Math.cos(this.pitch), Math.sin(this.pitch), Math.cos(h) * Math.cos(this.pitch));
+      // Stepping out of the slot, the gaze drops from the crack to the water.
+      const t = clamp((p.z - (this.canyon.length - 14)) / 17, 0, 1);
+      const pitch = this.pitch * (1 - 0.85 * t * t * (3 - 2 * t));
+      this.look.set(Math.sin(h) * Math.cos(pitch), Math.sin(pitch), Math.cos(h) * Math.cos(pitch));
       cam.lookAt(this.look.add(cam.position));
       return;
     }
@@ -187,6 +195,12 @@ export class CameraRig {
     const x = focus.x + Math.sin(a) * Math.cos(this.orbitEl) * this.orbitR;
     const z = focus.z + Math.cos(a) * Math.cos(this.orbitEl) * this.orbitR;
     let y = focus.y + Math.sin(this.orbitEl) * this.orbitR;
+    if (z > this.canyon.length - 0.5 && this.groundAt) {
+      // Out of the slot: only keep the camera above the ground.
+      cam.position.set(x, Math.max(y, this.groundAt(x, z) + 0.35), z);
+      cam.lookAt(focus);
+      return;
+    }
     const floor = this.canyon.floorY(z);
     y = clamp(y, floor + 0.35, this.canyon.height - 1.5);
     const b = this.canyon.bounds(clamp(z, 0, this.canyon.length), y);
