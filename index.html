@@ -5283,7 +5283,10 @@ void main() {
     vec3 c = scene.rgb * mix(1.0, vol.a, uVolume) + vol.rgb * uVolume;
     // Average-log-luminance metering, like a camera's matrix meter.
     float avg = exp(texture2D(tAdapted, vec2(0.5)).r);
-    float exposure = uManual > 0.0 ? uManual : uKey / max(avg, 1e-4);
+    // Deep in the slot a photographer opens up, but not all the way: very dark
+    // views brighten by up to two stops and keep their mood.
+    float lift = clamp(pow(1e-4 / max(avg, 1e-9), 0.4), 1.0, 4.0);
+    float exposure = uManual > 0.0 ? uManual : uKey / max(avg, 1e-4) * lift;
     // Clipped like a sensor, so bloom stays a faint veil instead of a flood.
     gl_FragColor = vec4(min(c * exposure, vec3(16.0)), 1.0);
   }
@@ -5295,8 +5298,8 @@ void main() {
   uniform sampler2D tAdapted;
   varying vec2 vUv;
   void main() {
-    vec4 vol = texture2D(tVolume, vUv);
-    vec3 c = (texture2D(tScene, vUv).rgb + uPhoto * texture2D(tPhoto, vUv).rgb) * vol.a + vol.rgb;
+    // The glowing dust is left out: the meter reads the rock and the sky.
+    vec3 c = texture2D(tScene, vUv).rgb + uPhoto * texture2D(tPhoto, vUv).rgb;
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     // Meter for the rock, as a photographer would: the blown-out crack and
     // beams count as at most a stop over the current exposure.
@@ -5306,7 +5309,7 @@ void main() {
     // photographer exposing for the glow, the deep shadows are left to fall dark.
     vec2 d = vUv - 0.5;
     float w = (1.0 - 0.6 * dot(d, d) * 4.0) * pow(clamp(l / exp(prev), 0.05, 2.0), 0.2);
-    gl_FragColor = vec4(log(max(l, 1e-5)) * w, w, 0.0, 1.0);
+    gl_FragColor = vec4(log(max(l, 1e-9)) * w, w, 0.0, 1.0);
   }
 `,Bd=`
   uniform sampler2D tLuma;
@@ -5315,7 +5318,11 @@ void main() {
   uniform float uRate;
   varying vec2 vUv;
   void main() {
-    vec2 m = textureLod(tLuma, vec2(0.5), uLevel).rg;
+    // Average the whole frame explicitly (a 16 x 16 grid of the metering
+    // image); a mip chain is not always generated for float targets.
+    vec2 m = vec2(0.0);
+    for (int j = 0; j < 16; j++) for (int i = 0; i < 16; i++) m += texture2D(tLuma, (vec2(float(i), float(j)) + 0.5) / 16.0).rg;
+    m /= 256.0;
     float cur = m.x / max(m.y, 1e-4);
     float prev = texture2D(tPrev, vec2(0.5)).r;
     gl_FragColor = vec4(mix(prev, cur, uRate), 0.0, 0.0, 1.0);
