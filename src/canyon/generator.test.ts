@@ -54,13 +54,20 @@ describe('canyon generator', () => {
 
   it('is a slot: a narrow crack above a wider belly', () => {
     let crack = 0, belly = 0, n = 0;
-    for (let z = 0; z <= canyon.length; z += 1) {
+    for (let z = 0; z < canyon.mouthStart; z += 1) {
       const top = canyon.bounds(z, canyon.height), mid = canyon.bounds(z, canyon.height * 0.4);
       crack += top.right - top.left; belly += mid.right - mid.left; n++;
       expect(top.right - top.left).toBeLessThan(2.6);
     }
     expect(crack / n).toBeLessThan((belly / n) * 0.45);
     expect(canyon.height / (belly / n)).toBeGreaterThan(5);
+  });
+
+  it('opens into a wide mouth at the far end', () => {
+    const end = canyon.bounds(canyon.length, canyon.height), floor = canyon.bounds(canyon.length, canyon.floorY(canyon.length) + 1);
+    expect(end.right - end.left).toBeGreaterThan(14);
+    expect(floor.right - floor.left).toBeGreaterThan(4);
+    expect(canyon.mouth(canyon.mouthStart - 1)).toBe(0);
   });
 
   it('carves overhangs, but not everywhere', () => {

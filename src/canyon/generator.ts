@@ -68,6 +68,8 @@ export class Canyon {
   /** Walkable range of the camera path along z. */
   readonly walkStart: number;
   readonly walkEnd: number;
+  /** Where the slot starts to open out towards the lake at its far end. */
+  readonly mouthStart: number;
   private readonly s: number[];
   private readonly phase: number[];
   private readonly amp: number[];
@@ -82,6 +84,7 @@ export class Canyon {
     this.height = o.height;
     this.walkStart = 8;
     this.walkEnd = this.length - 8;
+    this.mouthStart = this.length - 16;
     const rand = mulberry32(this.seed);
     this.s = Array.from({ length: 12 }, () => Math.floor(rand() * 1e6));
     this.phase = Array.from({ length: 8 }, () => rand() * Math.PI * 2);
@@ -109,6 +112,11 @@ export class Canyon {
     return w;
   }
 
+  /** 0 inside the slot, rising to 1 where the canyon opens onto the lake. */
+  mouth(z: number): number {
+    return smoothstep(this.mouthStart, this.length, z);
+  }
+
   /** Lateral lean of the slot with height: this twist is what makes overhangs. */
   shift(z: number, y: number): number {
     const t = clamp(y / this.height, -0.05, 1);
@@ -123,7 +131,8 @@ export class Canyon {
     const win = this.beamWindow(z, y);
     // Inside a window the slot stays plumb above the floor spot the beam lands on.
     const plumb = this.centerX(z - Math.tan((14 * Math.PI) / 180) * Math.max(y, 0)) - this.centerX(z);
-    return (drift + helix + lobes) * (1 - 0.88 * win) + plumb * win;
+    // Towards the lake the walls straighten and stand back.
+    return ((drift + helix + lobes) * (1 - 0.88 * win) + plumb * win) * (1 - 0.75 * this.mouth(z));
   }
 
   /** Half-width of the slot before small-scale erosion grooves. */
@@ -138,6 +147,9 @@ export class Canyon {
     w = lerp(w, w * crack, smoothstep(0.78, 0.97, t));
     w += 0.35 * this.beamWindow(z, y) * smoothstep(0.6, 0.95, t);
     const minimum = t < 0.08 ? 0.5 : lerp(0.5, 0.17, smoothstep(0.08, 0.95, t));
+    // The mouth: the walls fan out into a V that frames the water.
+    const m = this.mouth(z);
+    w += m * m * (2.6 + 9 * smoothstep(0, 1, t));
     return Math.max(w, minimum);
   }
 
