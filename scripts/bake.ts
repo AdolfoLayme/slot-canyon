@@ -67,6 +67,30 @@ for (let r = 0; r < floorDims.rows; r++) for (let c = 0; c < floorDims.cols; c++
 const S = samples.length;
 console.log(`samples ${S}, triangles ${indices.length / 3}`);
 
+// Floor samples that lie under the foot of a wall sit behind the rock and see
+// the open sky: they take the light of the nearest sample inside the slot.
+const donor = new Int32Array(S).map((_, i) => i);
+{
+  const inside = (i: number) => {
+    const { p } = samples[i];
+    const b = canyon.bounds(p.z, p.y + 0.08);
+    return p.x > b.left + 0.02 && p.x < b.right - 0.02;
+  };
+  for (let c = 0; c < floorDims.cols; c++) {
+    const at = (r: number) => offsets[2] + r * floorDims.cols + c;
+    for (let r = 0; r < floorDims.rows; r++) {
+      if (inside(at(r))) continue;
+      let best = -1;
+      for (let d = 1; d < floorDims.rows && best < 0; d++) {
+        if (r - d >= 0 && inside(at(r - d))) best = at(r - d);
+        else if (r + d < floorDims.rows && inside(at(r + d))) best = at(r + d);
+      }
+      if (best >= 0) donor[at(r)] = best;
+    }
+  }
+  console.log(`floor samples under the walls: ${donor.reduce((a, v, i) => a + (v !== i ? 1 : 0), 0)}`);
+}
+
 // The BVH reorders triangles, so a hit is resolved through its vertices:
 // the triangle's corner nearest the hit names the grid cell.
 const indexArr = geom.index!.array;
@@ -224,6 +248,11 @@ for (const [hi, hour] of BAKE_HOURS.entries()) {
   // Store indirect only: the renderer adds crisp direct sun from its shadow map.
   const ind = new Float32Array(S * 3);
   for (let i = 0; i < S * 3; i++) ind[i] = Math.max(E[i] - Ed[i], 0);
+  for (let i = 0; i < S; i++) if (donor[i] !== i) for (let c = 0; c < 3; c++) ind[i * 3 + c] = ind[donor[i] * 3 + c];
+  for (let i = 0; i < S; i++) if (donor[i] !== i) {
+    const a = (hi * textureTexels + i) * 4, b = (hi * textureTexels + donor[i]) * 4;
+    for (let c = 0; c < 4; c++) dirOut[a + c] = dirOut[b + c];
+  }
   smooth(ind);
   const o = hi * textureTexels * 4;
   for (let i = 0; i < S; i++) {
