@@ -20,8 +20,8 @@ export class CameraRig {
   s = 6;
   private velocity = 0;
   private tween: { from: number; to: number; t: number; duration: number } | null = null;
-  private yaw = 0; private pitch = 0.32;
-  private yawT = 0; private pitchT = 0.32;
+  private yaw = 0; private pitch = 0.6;
+  private yawT = 0; private pitchT = 0.6;
   private orbitAz = 2.4; private orbitEl = 0.5; private orbitR = 4.5;
   private orbitAzT = 2.4; private orbitElT = 0.5; private orbitRT = 4.5;
   private dragging: { x: number; y: number; id: number } | null = null;
@@ -32,6 +32,8 @@ export class CameraRig {
   private readonly keys = new Set<string>();
   tour: boolean;
   onMove?: (s: number) => void;
+  /** Called on every user or scripted move request. */
+  onInput?: () => void;
   private readonly tmp = new THREE.Vector3();
   private readonly tangent = new THREE.Vector3();
   private readonly look = new THREE.Vector3();
@@ -67,7 +69,7 @@ export class CameraRig {
     this.wake();
   }
 
-  wake() { this.idle = 0; }
+  wake() { this.idle = 0; this.onInput?.(); }
 
   setLook(yaw: number, pitch: number) { this.yaw = this.yawT = yaw; this.pitch = this.pitchT = pitch; }
 
@@ -145,7 +147,7 @@ export class CameraRig {
       if (this.tour && !this.reducedMotion && this.idle > 5 && !fwd) {
         this.velocity = damp(this.velocity, 0.55 * this.tourDir, 0.6, dt);
         this.yawT = damp(this.yawT, Math.sin(performance.now() * 0.00009) * 0.5, 0.3, dt);
-        this.pitchT = damp(this.pitchT, 0.42 + Math.sin(performance.now() * 0.00013) * 0.25, 0.3, dt);
+        this.pitchT = damp(this.pitchT, 0.6 + Math.sin(performance.now() * 0.00013) * 0.25, 0.3, dt);
         if (this.s > this.length - 2) this.tourDir = -1;
         if (this.s < 2) this.tourDir = 1;
       } else if (!fwd) {

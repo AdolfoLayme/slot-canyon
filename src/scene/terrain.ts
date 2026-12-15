@@ -182,6 +182,15 @@ export class Terrain {
     c.denseKey = '';
   }
 
+  /** The surface meshes the camera currently sees, dense or coarse. */
+  visibleMeshes(): THREE.Mesh[] {
+    return this.chunks.map(c => {
+      const m = c.dense?.visible ? c.dense : c.coarse;
+      m.userData.surface = c.surface;
+      return m;
+    });
+  }
+
   /** True once every chunk the camera wants dense has arrived. */
   get settled(): boolean {
     return this.chunks.every(c => !(this.wanted(c) && this.keyFor(c) !== '') || c.denseKey === this.keyFor(c));

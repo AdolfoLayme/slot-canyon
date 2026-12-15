@@ -13,6 +13,7 @@ import { Terrain } from './scene/terrain';
 import { createDust } from './scene/dust';
 import { chooseSources, createSandStreams } from './scene/sandStreams';
 import { CanyonPipeline } from './render/pipeline';
+import { PhotoMode } from './render/photo';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const host = $<HTMLDivElement>('scene');
@@ -120,7 +121,7 @@ async function boot() {
     beamDust = 0.35 + 0.65 * THREE.MathUtils.smoothstep(el, 0.17, 0.85);
     // Dust in the shade glows faintly with the slot's own bounce light and the sky.
     const amb = pipeline.volumeUniforms.uAmbientIn.value;
-    amb.setRGB(L.sunIrr[0] * 0.6 + L.skyZenith[0] * 2, L.sunIrr[1] * 0.3 + L.skyZenith[1] * 2, L.sunIrr[2] * 0.15 + L.skyZenith[2] * 2).multiplyScalar(0.004);
+    amb.setRGB(L.sunIrr[0] * 0.6 + L.skyZenith[0] * 2, L.sunIrr[1] * 0.3 + L.skyZenith[1] * 2, L.sunIrr[2] * 0.15 + L.skyZenith[2] * 2).multiplyScalar(0.0012);
     for (const p of particles) p.material.uniforms.uAmbient.value.copy(amb).multiplyScalar(0.5);
     updateWind();
 
@@ -146,7 +147,7 @@ async function boot() {
     const v = Number(windInput.value) / 100;
     if (spots) placeStreams();
     shared.uWind.value = v;
-    pipeline.volumeUniforms.uDensity.value = (0.0002 + v * 0.0012) * beamDust;
+    pipeline.volumeUniforms.uDensity.value = (0.0004 + v * 0.0016) * beamDust;
     dust.material.uniforms.uBright.value = 0.7 + v * 0.6;
     audio.setWind(v);
     $('wind-out').textContent = v < 0.08 ? 'Still' : v < 0.4 ? 'Breeze' : v < 0.75 ? 'Gusty' : 'Strong';
@@ -276,6 +277,47 @@ async function boot() {
     return 40;
   }
 
+  // --- photo mode ---------------------------------------------------------
+  // Path traces the rock from where you stand; any movement returns to live view.
+  const photoButton = $<HTMLButtonElement>('photo'), photoStatus = $('photo-status');
+  let photo: PhotoMode | null = null;
+  let photoOn = false;
+  const surfaceMaterials = [wallMaterial, wallMaterialR, floorMaterial, sky.material as THREE.ShaderMaterial];
+  async function enterPhoto() {
+    if (photoOn) return;
+    photoOn = true;
+    photoButton.setAttribute('aria-pressed', 'true');
+    photoStatus.hidden = false;
+    photoStatus.textContent = 'Building scene…';
+    try {
+      photo ??= new PhotoMode(renderer);
+      await photo.build(terrain, lightAt(hourFromSlider(Number(timeInput.value) / 1000)), camera, pipeline.focus, pipeline.fNumber);
+    } catch (err) {
+      console.error(err);
+      exitPhoto();
+      photoStatus.hidden = false;
+      photoStatus.textContent = 'Photo mode not supported here';
+      return;
+    }
+    if (!photoOn) return;
+    for (const m of surfaceMaterials) m.colorWrite = false;
+    pipeline.photo = photo.texture;
+    pipeline.dofEnabled = false;
+    pipeline.reset();
+  }
+  function exitPhoto() {
+    if (!photoOn) return;
+    photoOn = false;
+    photoButton.setAttribute('aria-pressed', 'false');
+    photoStatus.hidden = true;
+    for (const m of surfaceMaterials) m.colorWrite = true;
+    pipeline.photo = null;
+    pipeline.dofEnabled = true;
+    photo?.dispose();
+  }
+  photoButton.addEventListener('click', () => { if (photoOn) exitPhoto(); else void enterPhoto(); });
+  rig.onInput = () => exitPhoto();
+
   const hint = $('hint');
   renderer.domElement.addEventListener('pointerdown', () => hint.classList.add('hidden'), { once: true });
 
@@ -291,13 +333,18 @@ async function boot() {
     last = now;
     acc += dt; frames++;
     if (acc >= 0.5) { fps = frames / acc; fpsOut.textContent = `${Math.round(fps)} fps`; acc = 0; frames = 0; }
-    time += dt;
+    // A photo freezes the moment, like a shutter.
+    if (!photoOn) time += dt;
     shared.uTime.value = time;
-    rig.update(dt);
+    if (!photoOn) rig.update(dt);
     shared.uCamPos.value.copy(camera.position);
     terrain.update(camera.position.z);
     if (sunDirty) { pipeline.updateSun(scene, sunDir, box); sunDirty = false; }
-    pipeline.focus = focusDistance();
+    if (photoOn && photo?.ready) {
+      photo.step();
+      photoStatus.textContent = photo.compiling ? 'Compiling…' : `Path tracing · ${photo.samples} samples`;
+    }
+    if (!photoOn) pipeline.focus = focusDistance();
     if (Math.abs(camera.position.z - streamZ) > 8) placeStreams();
     for (const p of particles) {
       p.material.uniforms.uFocus.value = pipeline.focus;
@@ -323,6 +370,9 @@ async function boot() {
       goToZ(z: number) { rig.goTo(rig.sForZ(z), true); pipeline.reset(); },
       look: (yaw: number, pitch: number) => { rig.setLook(yaw, pitch); pipeline.reset(); },
       setTour: (on: boolean) => { rig.tour = on; syncTour(); },
+      enterPhoto,
+      exitPhoto,
+      get photoSamples() { return photo?.samples ?? 0; },
       setMode: (m: CameraMode) => document.querySelector<HTMLButtonElement>(`[data-mode="${m}"]`)?.click(),
       spots: () => spots,
       canyon,
