@@ -358,7 +358,7 @@ export class CanyonPipeline {
   private resetExposure = 6;
   private adaptIndex = 0;
   /** Exposure compensation in stops. */
-  exposureComp = 0.7;
+  exposureComp = 1.0;
   /** Fixed exposure multiplier; 0 means automatic metering. */
   manualExposure = 0;
   volumeAmount = 1;
