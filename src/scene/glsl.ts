@@ -25,24 +25,33 @@ export const SUN_SHADOW_GLSL = /* glsl */ `
 uniform sampler2D uSunDepth;
 uniform mat4 uSunMatrix;
 uniform vec2 uSunTexel;
+uniform float uSunBias; // depth bias, in depth-buffer units
 float sunDepthAt(vec2 uv) { return texture2D(uSunDepth, uv).r; }
 float sunVisibility(vec3 wp) {
   vec4 s = uSunMatrix * vec4(wp, 1.0);
   vec3 c = s.xyz / s.w;
   if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
-  return step(c.z - 0.0008, sunDepthAt(c.xy));
+  return step(c.z - uSunBias, sunDepthAt(c.xy));
+}
+/** Single tap, shifted by \`o\` texels: jittered per step, it softens beam edges over frames. */
+float sunVisibilityOffset(vec3 wp, vec2 o) {
+  vec4 s = uSunMatrix * vec4(wp, 1.0);
+  vec3 c = s.xyz / s.w;
+  c.xy += o * uSunTexel;
+  if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
+  return step(c.z - uSunBias, sunDepthAt(c.xy));
 }
 float sunVisibilityPCF(vec3 wp) {
   vec4 s = uSunMatrix * vec4(wp, 1.0);
   vec3 c = s.xyz / s.w;
   if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
   float sum = 0.0;
-  // 12-tap Poisson disc, 1.6 texel radius: soft-ish penumbra from the sun's 0.5 deg disc.
+  // 12-tap Poisson disc: a narrow penumbra, like the sun's 0.5 deg disc over a few metres.
   vec2 o[12];
   o[0]=vec2(-0.326,-0.406); o[1]=vec2(-0.840,-0.074); o[2]=vec2(-0.696,0.457); o[3]=vec2(-0.203,0.621);
   o[4]=vec2(0.962,-0.195); o[5]=vec2(0.473,-0.480); o[6]=vec2(0.519,0.767); o[7]=vec2(0.185,-0.893);
   o[8]=vec2(0.507,0.064); o[9]=vec2(0.896,0.412); o[10]=vec2(-0.322,-0.933); o[11]=vec2(-0.792,-0.598);
-  for (int i = 0; i < 12; i++) sum += step(c.z - 0.0009, sunDepthAt(c.xy + o[i] * uSunTexel * 1.6));
+  for (int i = 0; i < 12; i++) sum += step(c.z - uSunBias, sunDepthAt(c.xy + o[i] * uSunTexel * 1.2));
   return sum / 12.0;
 }
 `;
@@ -60,37 +69,31 @@ mat3 cotangentFrame(vec3 N, vec3 p, vec2 uv) {
 }
 `;
 
-/** Shared light uniforms for the canyon surfaces. */
-export const CANYON_LIGHT_GLSL = /* glsl */ `
-uniform vec3 uSunDir;
-uniform vec3 uSunColor;     // already scaled by intensity
-uniform vec3 uSkyIrr;       // irradiance from a fully open sky
-uniform vec3 uBounceTop;    // first-bounce colour near the rim
-uniform vec3 uBounceDeep;   // many-bounce colour deep in the slot
-uniform float uBounce;      // light admitted through the crack
-uniform float uRimY;
-uniform float uTime;
-uniform float uWind;
-uniform vec3 uFill;
-uniform sampler2D uBounds;
-uniform float uLength;
-
-vec3 canyonIndirect(vec3 wp, vec3 nWorld, float sky) {
-  float below = max(uRimY - wp.y, 0.0);
-  float depth = clamp(below / uRimY, 0.0, 1.0);
-  // Light arrives from the sunlit rock around the crack overhead: surfaces
-  // turned towards it glow, undersides of overhangs fall into shade.
-  vec4 rim = texture2D(uBounds, vec2(clamp(wp.z / uLength, 0.0, 1.0), 0.97));
-  vec3 toCrack = normalize(vec3((rim.x + rim.y) * 0.5 - wp.x, max(uRimY - wp.y, 0.5), 0.0));
-  float facing = max(dot(nWorld, toCrack), 0.0);
-  vec3 bounceCol = mix(uBounceTop, uBounceDeep, smoothstep(0.0, 0.8, depth));
-  float open = sqrt(clamp(sky * 9.0, 0.0, 1.0));
-  float fall = 0.14 + 0.86 * exp(-below / 10.0) + 0.9 * exp(-below / 2.5);
-  vec3 bounce = bounceCol * uBounce * fall * (0.04 + 0.96 * pow(facing, 2.6)) * (0.45 + 0.55 * open);
-  // Many-bounce fill: a dim, cooler red that reads violet next to the glow.
-  vec3 fill = uFill * uBounce * (0.5 + 0.5 * max(nWorld.y, 0.0));
-  // Cool skylight catches ridges that face the crack: the pink-white edges in photos.
-  vec3 skyLight = uSkyIrr * min(sky * 4.0, 1.0) * (0.15 + 1.6 * pow(facing, 3.0));
-  return bounce + fill + skyLight;
+/** Triplanar sampling in world space (no UV seams on the folded walls). */
+export const TRIPLANAR_GLSL = /* glsl */ `
+vec3 triWeights(vec3 n) {
+  vec3 w = pow(abs(n), vec3(4.0));
+  return w / (w.x + w.y + w.z);
+}
+vec4 triSample(sampler2D t, vec3 p, vec3 n) {
+  vec3 w = triWeights(n);
+  return texture(t, p.zy) * w.x + texture(t, p.xz) * w.y + texture(t, p.xy) * w.z;
+}
+/** Height for vertex displacement, from a mip that matches the mesh spacing. */
+float triHeight(sampler2D t, vec3 p, vec3 n) {
+  vec3 w = triWeights(n);
+  return textureLod(t, p.zy, 4.0).r * w.x + textureLod(t, p.xz, 4.0).r * w.y + textureLod(t, p.xy, 4.0).r * w.z;
+}
+/** Whiteout-blended triplanar normal map. */
+vec3 triNormal(sampler2D t, vec3 p, vec3 n, float strength) {
+  vec3 w = triWeights(n);
+  vec3 tx = texture(t, p.zy).xyz * 2.0 - 1.0;
+  vec3 ty = texture(t, p.xz).xyz * 2.0 - 1.0;
+  vec3 tz = texture(t, p.xy).xyz * 2.0 - 1.0;
+  tx.xy *= strength; ty.xy *= strength; tz.xy *= strength;
+  tx = vec3(tx.xy + n.zy, abs(tx.z) * n.x);
+  ty = vec3(ty.xy + n.xz, abs(ty.z) * n.y);
+  tz = vec3(tz.xy + n.xy, abs(tz.z) * n.z);
+  return normalize(tx.zyx * w.x + ty.xzy * w.y + tz.xyz * w.z);
 }
 `;

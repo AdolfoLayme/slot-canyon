@@ -1,23 +1,37 @@
 import * as THREE from 'three';
-import { CANYON_LIGHT_GLSL, NOISE_GLSL, SUN_SHADOW_GLSL, TBN_GLSL } from './glsl';
+import { NOISE_GLSL, SUN_SHADOW_GLSL, TRIPLANAR_GLSL } from './glsl';
+import { DECODE_GLSL } from '../light/bakeFormat';
+import { SKY_GLSL, STRATA_GLSL } from '../light/model';
 import type { PbrSet } from './textures';
+import type { BakeSurface } from '../light/bake';
 
 export interface SharedUniforms {
   uSunDepth: { value: THREE.Texture | null };
   uSunMatrix: { value: THREE.Matrix4 };
   uSunTexel: { value: THREE.Vector2 };
+  uSunBias: { value: number };
   uSunDir: { value: THREE.Vector3 };
+  /** Direct sun irradiance (colour times strength). */
   uSunColor: { value: THREE.Color };
-  uSkyIrr: { value: THREE.Color };
-  uBounceTop: { value: THREE.Color };
-  uBounceDeep: { value: THREE.Color };
-  uBounce: { value: number };
+  uSkyZenith: { value: THREE.Color };
+  uSkyHorizon: { value: THREE.Color };
+  uSunTint: { value: THREE.Color };
+  uSunStrength: { value: number };
+  /** Baked keyframes k0, k1 and blend t. */
+  uBakeBlend: { value: THREE.Vector3 };
+  uBakeCount: { value: number };
+  /** Rough indirect level used when no bake matches (custom seeds). */
+  uAmbient: { value: THREE.Color };
+  uHasBake: { value: number };
+  uDebug: { value: number };
   uRimY: { value: number };
   uTime: { value: number };
   uWind: { value: number };
-  uFill: { value: THREE.Color };
   uBounds: { value: THREE.Texture | null };
   uLength: { value: number };
+  uCamPos: { value: THREE.Vector3 };
+  /** Distance over which GPU displacement fades out (start, end). */
+  uDispFade: { value: THREE.Vector2 };
 }
 
 export function createSharedUniforms(rimY: number, length: number): SharedUniforms {
@@ -25,187 +39,288 @@ export function createSharedUniforms(rimY: number, length: number): SharedUnifor
     uSunDepth: { value: null },
     uSunMatrix: { value: new THREE.Matrix4() },
     uSunTexel: { value: new THREE.Vector2(1 / 1024, 1 / 4096) },
+    uSunBias: { value: 0.0002 },
     uSunDir: { value: new THREE.Vector3(0, 1, 0) },
     uSunColor: { value: new THREE.Color(1, 1, 1) },
-    uSkyIrr: { value: new THREE.Color(0.3, 0.4, 0.6) },
-    uBounceTop: { value: new THREE.Color(1, 0.7, 0.45) },
-    uBounceDeep: { value: new THREE.Color(1, 0.4, 0.2) },
-    uBounce: { value: 1 },
+    uSkyZenith: { value: new THREE.Color(0.1, 0.2, 0.5) },
+    uSkyHorizon: { value: new THREE.Color(0.4, 0.5, 0.6) },
+    uSunTint: { value: new THREE.Color(1, 1, 1) },
+    uSunStrength: { value: 1 },
+    uBakeBlend: { value: new THREE.Vector3(0, 0, 0) },
+    uBakeCount: { value: 1 },
+    uAmbient: { value: new THREE.Color(0.2, 0.08, 0.05) },
+    uHasBake: { value: 0 },
+    uDebug: { value: 0 },
     uRimY: { value: rimY },
     uTime: { value: 0 },
     uWind: { value: 0.4 },
-    uFill: { value: new THREE.Color(0.5, 0.2, 0.3) },
     uBounds: { value: null },
     uLength: { value: length },
+    uCamPos: { value: new THREE.Vector3() },
+    uDispFade: { value: new THREE.Vector2(14, 24) },
   };
 }
 
-const VERTEX_DECL = /* glsl */ `
-attribute vec2 aUv;
-attribute float aSky;
-varying vec3 vWorld;
-varying vec3 vWorldN;
-varying vec2 vSurfUv;
-varying float vSky;
-`;
-const VERTEX_BODY = /* glsl */ `
-vWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
-vWorldN = normalize(mat3(modelMatrix) * objectNormal);
-vSurfUv = aUv;
-vSky = aSky;
-`;
-
-const FRAG_DECL = /* glsl */ `
-varying vec3 vWorld;
-varying vec3 vWorldN;
-varying vec2 vSurfUv;
-varying float vSky;
+const COMMON_FRAG = /* glsl */ `
 ${NOISE_GLSL}
 ${SUN_SHADOW_GLSL}
-${TBN_GLSL}
-${CANYON_LIGHT_GLSL}
+${TRIPLANAR_GLSL}
+${DECODE_GLSL}
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uBakeBlend;
+uniform float uBakeCount;
+uniform vec3 uAmbient;
+uniform float uHasBake;
+uniform float uDebug;
+uniform sampler2D tBake;
+uniform sampler2D tBakeDir;
+uniform vec2 uBakeSize;
+uniform vec2 uBakeScale;
+uniform float uTime;
+uniform float uWind;
+varying vec3 vWorld;
+varying vec3 vNormal;
+varying vec2 vGrid;
+
+/** Multi-bounce irradiance from the offline bake, blended between two hours. */
+vec3 bakedIrradiance() {
+  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0), uBakeSize - 1.0);
+  float u = (g.x + 0.5) / uBakeSize.x;
+  float v0 = (uBakeBlend.x * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
+  float v1 = (uBakeBlend.y * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
+  vec3 a = decodeBake(texture2D(tBake, vec2(u, v0)).rgb);
+  vec3 b = decodeBake(texture2D(tBake, vec2(u, v1)).rgb);
+  return mix(uAmbient, mix(a, b, uBakeBlend.z), uHasBake);
+}
+/**
+ * How much more (or less) bounce light a bump receives than the smooth wall
+ * under it, from the baked direction the light mostly arrives from.
+ */
+float bakedRelief(vec3 N, vec3 Ng) {
+  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0), uBakeSize - 1.0);
+  float u = (g.x + 0.5) / uBakeSize.x;
+  float v0 = (uBakeBlend.x * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
+  float v1 = (uBakeBlend.y * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
+  vec4 d = mix(texture2D(tBakeDir, vec2(u, v0)), texture2D(tBakeDir, vec2(u, v1)), uBakeBlend.z);
+  vec3 dir = normalize(d.xyz * 2.0 - 1.0);
+  float conc = d.a * uHasBake;
+  return max(0.12, 1.0 + 1.8 * conc * (dot(N, dir) - dot(Ng, dir)));
+}
 `;
 
-/** Replace lighting so the sun uses our light-space depth and indirect light models the slot's bounce. */
-function lightingChunks(shader: THREE.WebGLProgramParametersWithUniforms) {
-  shader.fragmentShader = shader.fragmentShader
-    .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = surfRough;')
-    .replace('#include <normal_fragment_maps>', /* glsl */ `
-      {
-        mat3 tf = cotangentFrame(normal, -vViewPosition, surfUv);
-        normal = normalize(tf * surfNt);
-      }
-      vec3 nWorld = normalize((vec4(normal, 0.0) * viewMatrix).xyz);`)
-    .replace('#include <lights_fragment_begin>', /* glsl */ `
-      #include <lights_fragment_begin>
-      {
-        IncidentLight sunL;
-        sunL.direction = normalize((viewMatrix * vec4(uSunDir, 0.0)).xyz);
-        float vis = sunVisibilityPCF(vWorld + normalize(vWorldN) * 0.035);
-        sunL.color = uSunColor * vis;
-        sunL.visible = true;
-        RE_Direct(sunL, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight);
-      }`)
-    .replace('#include <lights_fragment_maps>', '#include <lights_fragment_maps>\nirradiance += canyonIndirect(vWorld, nWorld, vSky);')
-    .replace('#include <aomap_fragment>', 'reflectedLight.indirectDiffuse *= surfAO;');
-}
+const COMMON_VERT = /* glsl */ `
+${TRIPLANAR_GLSL}
+attribute vec2 aGrid;
+uniform sampler2D tDisp;
+uniform float uDispAmp;
+uniform float uDispScale;
+uniform vec2 uDispFade;
+uniform vec3 uCamPos;
+varying vec3 vWorld;
+varying vec3 vNormal;
+varying vec2 vGrid;
+`;
 
-export function createWallMaterial(a: PbrSet, b: PbrSet, shared: SharedUniforms): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, side: THREE.FrontSide });
-  mat.onBeforeCompile = shader => {
-    Object.assign(shader.uniforms, shared, {
+/**
+ * Sandstone walls: GPU-displaced from a scanned height map, triplanar scanned
+ * albedo and normals, bedding colours that follow the strata coordinate, live
+ * sun with the canyon's shadow map and multi-bounce light from the bake.
+ */
+export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | null, shared: SharedUniforms): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      ...shared,
       tADiff: { value: a.diff }, tANor: { value: a.nor }, tAArm: { value: a.arm },
-      tBDiff: { value: b.diff }, tBNor: { value: b.nor }, tBArm: { value: b.arm },
-      uNormalScale: { value: 0.22 },
-    });
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', `#include <common>\n${VERTEX_DECL}\nattribute float aStrata;\nattribute float aGroove;\nvarying float vStrata;\nvarying float vGroove;`)
-      .replace('#include <project_vertex>', `#include <project_vertex>\n${VERTEX_BODY}\nvStrata = aStrata;\nvGroove = aGroove;`);
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${FRAG_DECL}
-        uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tBArm;
-        uniform float uNormalScale;
-        varying float vStrata;
-        varying float vGroove;
-        // Navajo sandstone bedding colours (linear), cycled by the strata coordinate.
-        vec3 strataColor(float s, vec3 wp) {
-          float k = s * 0.155 + 0.45 * vnoise(vec3(wp.z * 0.025, s * 0.04, 11.0));
-          float f = fract(k);
-          vec3 salmon = vec3(0.76, 0.40, 0.18);
-          vec3 orange = vec3(0.72, 0.31, 0.09);
-          vec3 red = vec3(0.54, 0.17, 0.07);
-          vec3 cream = vec3(0.82, 0.56, 0.32);
-          vec3 maroon = vec3(0.40, 0.12, 0.07);
-          vec3 c = mix(orange, salmon, smoothstep(0.0, 0.22, f));
-          c = mix(c, cream, smoothstep(0.30, 0.36, f) * (1.0 - smoothstep(0.42, 0.52, f)));
-          c = mix(c, red, smoothstep(0.62, 0.72, f));
-          c = mix(c, maroon, smoothstep(0.80, 0.86, f) * (1.0 - smoothstep(0.88, 0.95, f)));
-          c = mix(c, orange, smoothstep(0.93, 1.0, f));
-          // thin laminae within each bed, dipping like cross-beds
-          float ls = (s + wp.z * 0.09 * sin(s * 0.37)) * 5.0;
-          float aa = 1.0 - smoothstep(0.25, 0.7, fwidth(ls));
-          float lam = vnoise(vec3(wp.z * 0.12, ls, 5.0));
-          return c * (1.0 + (lam - 0.5) * 0.3 * aa);
-        }`)
-      .replace('#include <map_fragment>', /* glsl */ `
-        vec2 surfUv = vSurfUv;
-        float bandN = vnoise(vec3(vWorld.z * 0.04, vStrata * 0.35, 3.0));
-        float mixB = smoothstep(0.38, 0.62, vnoise(vec3(vStrata * 0.3 + bandN * 1.3, vWorld.z * 0.02, 7.0)));
-        vec2 uvA = surfUv / 3.4;
-        vec2 uvB = surfUv / 4.3 + vec2(0.37, 0.11);
-        vec3 dA = texture2D(tADiff, uvA).rgb, dB = texture2D(tBDiff, uvB).rgb;
+      tBDiff: { value: b.diff }, tBNor: { value: b.nor },
+      tDisp: { value: a.disp },
+      tBake: { value: bake?.texture ?? null },
+      tBakeDir: { value: bake?.dir ?? null },
+      uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
+      uBakeScale: { value: new THREE.Vector2(0.5, 0.5) },
+      uDispAmp: { value: 0.045 },
+      uDispScale: { value: 0.42 },
+      uNormalScale: { value: 0.5 },
+    },
+    vertexShader: /* glsl */ `
+      ${COMMON_VERT}
+      attribute float aStrata;
+      attribute float aSky;
+      attribute float aGroove;
+      varying float vStrata;
+      varying float vGroove;
+      varying float vSky;
+      void main() {
+        vec3 n = normalize(normal);
+        vec3 p = position;
+        float fade = 1.0 - smoothstep(uDispFade.x, uDispFade.y, distance(p, uCamPos));
+        // Scanned relief at two scales, plus fine flutes cut along the bedding.
+        float h = triHeight(tDisp, p * uDispScale, n) * 0.7 + triHeight(tDisp, p * uDispScale * 2.7 + 0.37, n) * 0.3 - 0.5;
+        float flute = sin(aStrata * 23.0 + p.z * 0.6) * 0.5 + sin(aStrata * 57.0 - p.z * 0.9) * 0.25;
+        p += n * ((h - 0.5) * uDispAmp + (flute - 0.75) * 0.006 * (1.0 - aGroove)) * fade;
+        vWorld = p;
+        vNormal = n;
+        vGrid = aGrid;
+        vStrata = aStrata;
+        vGroove = aGroove;
+        vSky = aSky;
+        gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      ${COMMON_FRAG}
+      ${STRATA_GLSL}
+      uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tDisp;
+      uniform float uDispScale;
+      uniform float uNormalScale;
+      varying float vStrata;
+      varying float vGroove;
+      varying float vSky;
+      void main() {
+        vec3 Ng = normalize(vNormal);
+        if (!gl_FrontFacing) Ng = -Ng;
+        vec3 p = vWorld;
+        // Two scanned rocks mixed by a slow noise so no single scan repeats.
+        float mixB = smoothstep(0.35, 0.65, vnoise(vec3(p.z * 0.07, vStrata * 0.18, 3.0)));
+        vec3 pa = p * uDispScale, pb = p * uDispScale * 0.61 + vec3(0.21, 0.47, 0.13);
+        vec3 dA = triSample(tADiff, pa, Ng).rgb, dB = triSample(tBDiff, pb, Ng).rgb;
+        vec3 dA2 = triSample(tADiff, p * 0.09 + 0.5, Ng).rgb;
         vec3 avgA = textureLod(tADiff, vec2(0.5), 12.0).rgb, avgB = textureLod(tBDiff, vec2(0.5), 12.0).rgb;
-        vec3 detail = pow(clamp(mix(dA / max(avgA, vec3(0.02)), dB / max(avgB, vec3(0.02)), mixB * 0.7), 0.3, 1.9), vec3(0.65));
-        float detailL = dot(detail, vec3(0.3, 0.5, 0.2));
-        float s = vStrata + 0.6 * bandN;
-        vec3 albedo = strataColor(s, vWorld) * mix(vec3(1.0), mix(vec3(detailL), detail, 0.35), 0.7);
-        // Hair-thin laminae, the fine parallel lines of wind-deposited sand.
-        float hl = vStrata * 9.0 + vWorld.z * 0.05 + bandN * 2.0;
-        float hlAA = 1.0 - smoothstep(0.3, 0.9, fwidth(hl));
-        albedo *= 1.0 - 0.16 * hlAA * smoothstep(0.75, 1.0, sin(hl * 6.2831) * 0.5 + 0.5);
-        albedo *= mix(vec3(1.0), vec3(0.78, 0.66, 0.62), vGroove * 0.55);
-        // Paler, wind-polished rock where flood debris sands the lower wall.
-        float scour = 1.0 - smoothstep(0.4, 2.4, vWorld.y);
-        albedo = mix(albedo, albedo * vec3(1.12, 1.05, 1.0), scour * 0.6);
-        diffuseColor.rgb = albedo;
-        vec3 armS = mix(texture2D(tAArm, uvA).rgb, texture2D(tBArm, uvB).rgb, mixB);
-        float surfRough = clamp(0.7 + 0.3 * armS.g, 0.0, 1.0);
-        float surfAO = mix(1.0, armS.r, 0.75) * (1.0 - 0.3 * vGroove);
-        vec3 nA = texture2D(tANor, uvA).xyz * 2.0 - 1.0, nB = texture2D(tBNor, uvB).xyz * 2.0 - 1.0;
-        vec3 surfNt = mix(nA, nB, mixB);
-        surfNt.xy *= uNormalScale;
-        // Fine flutes between the modelled grooves, faded out before they alias.
-        float fl = vStrata / 0.29 * 6.2831 + bandN * 3.0;
-        float flAA = 1.0 - smoothstep(0.6, 1.6, fwidth(fl));
-        surfNt.y += cos(fl) * 0.22 * flAA;
-        surfNt = normalize(surfNt);`);
-    lightingChunks(shader);
-    mat.userData.shader = shader;
-  };
-  return mat;
+        vec3 detail = mix(dA / max(avgA, vec3(0.03)), dB / max(avgB, vec3(0.03)), mixB * 0.6);
+        detail *= mix(1.0, dot(dA2 / max(avgA, vec3(0.03)), vec3(0.33)), 0.35);
+        float lumD = dot(detail, vec3(0.3, 0.5, 0.2));
+        // Bedding: thick colour beds with wavy, cross-bedded laminae inside them.
+        float warp = fbm3(vec3(p.z * 0.05, vStrata * 0.12, 1.7));
+        float s = vStrata + 1.4 * warp + 0.25 * sin(p.z * 0.21 + vStrata * 0.3);
+        vec3 albedo = strataAlbedo(s);
+        float lam = s * 7.0 + sin(p.z * 0.9 + s * 0.8) * 0.35;
+        float lamAA = 1.0 - smoothstep(0.35, 0.9, fwidth(lam));
+        float laminae = smoothstep(0.55, 1.0, sin(lam * 6.2831) * 0.5 + 0.5) * lamAA;
+        float hair = s * 31.0 + warp * 4.0;
+        float hairAA = 1.0 - smoothstep(0.3, 0.8, fwidth(hair));
+        albedo *= 1.0 - 0.14 * laminae - 0.07 * hairAA * smoothstep(0.7, 1.0, sin(hair * 6.2831));
+        // Iron staining and paler wind-polished patches.
+        float stain = fbm3(vec3(p.x * 0.4, p.y * 0.15, p.z * 0.25));
+        albedo *= mix(vec3(1.0), vec3(1.08, 0.92, 0.9), smoothstep(0.55, 0.8, stain));
+        albedo *= mix(vec3(1.0), vec3(0.8, 0.7, 0.68), vGroove * 0.5);
+        albedo = mix(albedo, albedo * vec3(1.15, 1.08, 1.02), (1.0 - smoothstep(0.3, 2.5, p.y)) * 0.5);
+        albedo *= pow(clamp(lumD, 0.3, 2.0), 0.5) * mix(vec3(1.0), detail / max(lumD, 0.05), 0.3);
+        albedo = clamp(albedo, 0.0, 0.85);
+
+        vec3 nA = triNormal(tANor, pa, Ng, uNormalScale);
+        vec3 nB = triNormal(tBNor, pb, Ng, uNormalScale * 0.8);
+        vec3 N = normalize(mix(nA, nB, mixB * 0.6));
+        float ao = mix(1.0, triSample(tAArm, pa, Ng).r, 0.8) * (1.0 - 0.25 * vGroove);
+
+        // The shadow caster is the smooth baked mesh; step clear of the carved
+        // relief (and towards the sun) so the relief never shadows itself in stripes.
+        float vis = sunVisibilityPCF(vWorld + Ng * 0.07 + uSunDir * 0.12);
+        vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
+        // Bounce light arrives mostly from the sunlit rock around the crack:
+        // bumps facing up-slot catch a little more of it.
+        vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, Ng);
+        vec3 col = albedo / 3.14159 * (direct + indirect);
+        if (uDebug > 0.5) col = vec3(fract(log2(dot(bakedIrradiance(), vec3(0.3, 0.6, 0.1)) + 1e-6) / 4.0), vGrid.y / 170.0, 0.0) * 0.2;
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  });
 }
 
-export function createFloorMaterial(sand: PbrSet, shared: SharedUniforms): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0 });
-  mat.onBeforeCompile = shader => {
-    Object.assign(shader.uniforms, shared, { tSDiff: { value: sand.diff }, tSNor: { value: sand.nor }, tSArm: { value: sand.arm } });
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', `#include <common>\n${VERTEX_DECL}`)
-      .replace('#include <project_vertex>', `#include <project_vertex>\n${VERTEX_BODY}`);
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${FRAG_DECL}\nuniform sampler2D tSDiff, tSNor, tSArm;`)
-      .replace('#include <map_fragment>', /* glsl */ `
-        vec2 surfUv = vWorld.xz;
-        vec2 suv = surfUv / 1.7;
+/** Sand floor with real ripple relief near the camera and scanned grain detail. */
+export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shared: SharedUniforms): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      ...shared,
+      tSDiff: { value: sand.diff }, tSNor: { value: sand.nor }, tSArm: { value: sand.arm },
+      tDisp: { value: sand.disp },
+      tBake: { value: bake?.texture ?? null },
+      tBakeDir: { value: bake?.dir ?? null },
+      uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
+      uBakeScale: { value: new THREE.Vector2(0.5, 1) },
+      uDispAmp: { value: 0.02 },
+      uDispScale: { value: 0.6 },
+    },
+    vertexShader: /* glsl */ `
+      ${COMMON_VERT}
+      ${NOISE_GLSL}
+      uniform float uTime;
+      uniform float uWind;
+      float ripples(vec2 xz) {
+        float warp = fbm3(vec3(xz * 0.6, 1.0)) * 1.6;
+        float ph = xz.y * 52.0 + warp * 9.0 + sin(xz.x * 3.1 + xz.y * 0.7) * 1.5 - uTime * uWind * 0.6;
+        float saw = fract(ph / 6.2831);
+        float rip = saw < 0.72 ? saw / 0.72 : (1.0 - saw) / 0.28;
+        return (rip - 0.5) * (0.35 + 0.65 * vnoise(vec3(xz * 0.5, 9.0)));
+      }
+      void main() {
+        vec3 p = position;
+        float fade = 1.0 - smoothstep(uDispFade.x * 0.6, uDispFade.y * 0.6, distance(p, uCamPos));
+        float h = texture2D(tDisp, p.xz * uDispScale).r - 0.5;
+        p.y += (h * uDispAmp + ripples(p.xz) * 0.012) * fade;
+        vWorld = p;
+        vNormal = normal;
+        vGrid = aGrid;
+        gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      ${COMMON_FRAG}
+      uniform sampler2D tSDiff, tSNor, tSArm;
+      uniform float uDispScale;
+      void main() {
+        vec3 p = vWorld;
+        vec2 suv = p.xz * uDispScale;
         vec3 sd = texture2D(tSDiff, suv).rgb;
         vec3 sAvg = textureLod(tSDiff, vec2(0.5), 12.0).rgb;
         vec3 detail = clamp(sd / max(sAvg, vec3(0.02)), 0.4, 1.8);
-        // Wind ripples: crests about 12 cm apart run across the slot and migrate
-        // slowly down-wind. They fade out before they would alias at a distance.
-        float warp = fbm3(vec3(vWorld.xz * 0.6, 1.0)) * 1.6;
-        float ph = vWorld.z * 52.0 + warp * 9.0 + sin(vWorld.x * 3.1 + vWorld.z * 0.7) * 1.5 - uTime * uWind * 0.6;
+        float big = vnoise(vec3(p.xz * 0.15, 2.0));
+        vec3 sandCol = vec3(0.55, 0.38, 0.26) * (0.88 + 0.24 * big);
+        // Darker, coarser sand gathers in the ripple troughs.
+        float warp = fbm3(vec3(p.xz * 0.6, 1.0)) * 1.6;
+        float ph = p.z * 52.0 + warp * 9.0 + sin(p.x * 3.1 + p.z * 0.7) * 1.5 - uTime * uWind * 0.6;
         float ripAA = 1.0 - smoothstep(0.8, 2.2, fwidth(ph));
         float saw = fract(ph / 6.2831);
-        float rip = saw < 0.72 ? saw / 0.72 : (1.0 - saw) / 0.28; // gentle stoss, steep lee
+        float trough = smoothstep(0.62, 0.78, saw) * (1.0 - smoothstep(0.9, 1.0, saw)) * ripAA;
         float dRip = (saw < 0.72 ? 1.0 / 0.72 : -1.0 / 0.28) * 52.0 / 6.2831;
-        float ripAmp = (0.35 + 0.65 * vnoise(vec3(vWorld.xz * 0.5, 9.0))) * ripAA;
         // Fine sand streaming along the floor in gusts.
-        float flow = fbm3(vec3(vWorld.x * 1.6, vWorld.z * 0.22 - uTime * uWind * 1.1, uTime * 0.07));
+        float flow = fbm3(vec3(p.x * 1.6, p.z * 0.22 - uTime * uWind * 1.1, uTime * 0.07));
         float streak = smoothstep(0.52, 0.78, flow) * smoothstep(0.02, 0.4, uWind);
-        vec3 sandCol = vec3(0.62, 0.33, 0.17) * (0.92 + 0.16 * vnoise(vec3(vWorld.xz * 0.15, 2.0)));
         vec3 albedo = sandCol * mix(vec3(dot(detail, vec3(0.3, 0.5, 0.2))), detail, 0.5);
-        albedo *= 1.0 + 0.05 * (rip - 0.5) * ripAmp;
-        albedo = mix(albedo, albedo * vec3(1.22, 1.14, 1.06), streak * 0.85);
-        diffuseColor.rgb = albedo;
-        vec3 armS = texture2D(tSArm, suv).rgb;
-        float surfRough = clamp(0.8 + 0.2 * armS.g - streak * 0.08, 0.0, 1.0);
-        float surfAO = mix(1.0, armS.r, 0.7);
-        vec3 surfNt = texture2D(tSNor, suv).xyz * 2.0 - 1.0;
-        surfNt.xy *= 0.9;
-        surfNt.y -= dRip * 0.0035 * ripAmp;
-        surfNt = normalize(surfNt);`);
-    lightingChunks(shader);
-    mat.userData.shader = shader;
-  };
-  return mat;
+        albedo *= 1.0 - 0.12 * trough;
+        albedo = mix(albedo, albedo * vec3(1.18, 1.12, 1.05), streak * 0.7);
+        vec3 nt = texture2D(tSNor, suv).xyz * 2.0 - 1.0;
+        vec3 N = normalize(vec3(nt.x * 0.8, 1.0, -nt.y * 0.8) + vec3(0.0, 0.0, -dRip * 0.012 * ripAA));
+        float ao = mix(1.0, texture2D(tSArm, suv).r, 0.7);
+        float vis = sunVisibilityPCF(p + vec3(0.0, 0.05, 0.0) + uSunDir * 0.08);
+        vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
+        vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, vec3(0.0, 1.0, 0.0));
+        gl_FragColor = vec4(albedo / 3.14159 * (direct + indirect), 1.0);
+      }`,
+  });
+}
+
+/** HDR sky, seen only through the crack. Same radiance model the bake used. */
+export function createSkyMaterial(shared: SharedUniforms): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: { ...shared },
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = position;
+        vec4 p = projectionMatrix * mat4(mat3(viewMatrix)) * vec4(position, 1.0);
+        gl_Position = p.xyww;
+      }`,
+    fragmentShader: /* glsl */ `
+      ${SKY_GLSL}
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      varying vec3 vDir;
+      void main() {
+        vec3 d = normalize(vDir);
+        vec3 col = skyRadiance(d, uSunDir);
+        // Sun disc: about 0.27 deg radius.
+        col += uSunColor * smoothstep(0.999985, 0.999992, dot(d, uSunDir)) * 6000.0;
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  });
 }

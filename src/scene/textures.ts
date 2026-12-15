@@ -1,13 +1,13 @@
 import * as THREE from 'three';
 
 export type SetName = 'wallA' | 'wallB' | 'sand';
-export interface PbrSet { diff: THREE.Texture; nor: THREE.Texture; arm: THREE.Texture; scanned: boolean }
+export interface PbrSet { diff: THREE.Texture; nor: THREE.Texture; arm: THREE.Texture; disp: THREE.Texture; scanned: boolean }
 
 // Scanned CC0 maps live in src/assets/textures as <set>_<diff|nor|arm>.jpg
 // (see README for sources). They are inlined into the single-file build.
 const files = import.meta.glob('../assets/textures/*.jpg', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 
-function urlFor(set: SetName, map: 'diff' | 'nor' | 'arm'): string | undefined {
+function urlFor(set: SetName, map: 'diff' | 'nor' | 'arm' | 'disp'): string | undefined {
   const key = Object.keys(files).find(k => k.endsWith(`/${set}_${map}.jpg`));
   return key ? files[key] : undefined;
 }
@@ -69,17 +69,25 @@ function proceduralSet(set: SetName, anisotropy: number): PbrSet {
     arm[i * 4] = 255 * Math.min(1, 0.9 + h[i] * 0.25); arm[i * 4 + 1] = 255 * (0.86 - tint[i] * 0.1); arm[i * 4 + 2] = 0; arm[i * 4 + 3] = 255;
   }
   const mk = (d: Uint8Array, color: boolean) => { const t = new THREE.DataTexture(d, size, size); t.needsUpdate = true; return prepare(t, color, anisotropy); };
-  return { diff: mk(diff, true), nor: mk(nor, false), arm: mk(arm, false), scanned: false };
+  return { diff: mk(diff, true), nor: mk(nor, false), arm: mk(arm, false), disp: flatDisp(anisotropy), scanned: false };
+}
+
+function flatDisp(anisotropy: number): THREE.Texture {
+  const t = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  t.needsUpdate = true;
+  return prepare(t, false, anisotropy);
 }
 
 export function loadSet(set: SetName, anisotropy: number, manager: THREE.LoadingManager): PbrSet {
   const d = urlFor(set, 'diff'), n = urlFor(set, 'nor'), a = urlFor(set, 'arm');
   if (!d || !n || !a) return proceduralSet(set, anisotropy);
   const loader = new THREE.TextureLoader(manager);
+  const disp = urlFor(set, 'disp');
   return {
     diff: prepare(loader.load(d), true, anisotropy),
     nor: prepare(loader.load(n), false, anisotropy),
     arm: prepare(loader.load(a), false, anisotropy),
+    disp: disp ? prepare(loader.load(disp), false, 1) : flatDisp(1),
     scanned: true,
   };
 }
