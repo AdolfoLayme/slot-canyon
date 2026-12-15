@@ -357,7 +357,7 @@ export class Canyon {
    * Both walls as height-field sheets, each continuing over a rounded lip into
    * a strip of rim rock so the slot is closed to sunlight except at the crack.
    */
-  buildWalls(res: Resolution = { alongPerMetre: 4, upPerMetre: 6 }): [WallGeometry, WallGeometry] {
+  buildWalls(res: Resolution = { alongPerMetre: 4, upPerMetre: 6 }, withSky = true): [WallGeometry, WallGeometry] {
     const bottom = -0.9;
     const cols = Math.max(8, Math.round(this.length * res.alongPerMetre)) + 1;
     const wallRows = Math.max(8, Math.round((this.height - bottom) * res.upPerMetre)) + 1;
@@ -403,7 +403,7 @@ export class Canyon {
             x = col[j]; y = ys[j];
             str = strCol[j];
             trough = side < 0 ? troughL[j] : troughR[j];
-            sky = skyView(x, y, j, ys, colL, colR, wallRows);
+            sky = withSky ? skyView(x, y, j, ys, colL, colR, wallRows) : 1;
             if (j > 0) arc += Math.hypot(x - col[j - 1], y - ys[j - 1]);
           } else if (j < wallRows + lipRows) {
             const a = ((j - wallRows + 1) / lipRows) * (Math.PI / 2);

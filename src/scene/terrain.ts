@@ -72,8 +72,10 @@ export class Terrain {
     this.floorCols = Math.round(canyon.length * FLOOR_RES.alongPerMetre) + 1;
     this.floorRows = FLOOR_RES.across + 1;
 
-    // Whole coarse walls, seen only by the sun's camera, cast the canyon's shadow.
-    for (const [side, w] of this.walls.entries()) {
+    // Whole walls, seen only by the sun's camera, cast the canyon's shadow. They
+    // are finer than the baked grid so the sharp lips drawn up close stay inside them.
+    const casters = canyon.buildWalls({ alongPerMetre: 5, upPerMetre: 10 }, false);
+    for (const [side, w] of casters.entries()) {
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(w.position, 3));
       g.setIndex(new THREE.BufferAttribute(w.index, 1));
