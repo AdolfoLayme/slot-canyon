@@ -165,13 +165,13 @@ const LUMA_FRAG = /* glsl */ `
     vec3 c = (texture2D(tScene, vUv).rgb + uPhoto * texture2D(tPhoto, vUv).rgb) * vol.a + vol.rgb;
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     // Meter for the rock, as a photographer would: the blown-out crack and
-    // beams count as at most 1.5 stops over the current exposure.
+    // beams count as at most a stop over the current exposure.
     float prev = texture2D(tAdapted, vec2(0.5)).r;
-    l = min(l, exp(prev + 1.0));
+    l = min(l, exp(prev + 0.7));
     // The meter favours the middle of the frame and the lit rock: like a
     // photographer exposing for the glow, the deep shadows are left to fall dark.
     vec2 d = vUv - 0.5;
-    float w = (1.0 - 0.6 * dot(d, d) * 4.0) * pow(clamp(l / exp(prev), 0.05, 2.7), 0.35);
+    float w = (1.0 - 0.6 * dot(d, d) * 4.0) * pow(clamp(l / exp(prev), 0.05, 2.0), 0.2);
     gl_FragColor = vec4(log(max(l, 1e-5)) * w, w, 0.0, 1.0);
   }
 `;
