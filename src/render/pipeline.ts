@@ -38,6 +38,7 @@ const VOLUME_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uWind;
   uniform float uRimY;
+  uniform float uLength;
   uniform float uMaxDist;
   uniform float uG;
   uniform int uSteps;
@@ -55,7 +56,8 @@ const VOLUME_FRAG = /* glsl */ `
     d += 1.1 * smoothstep(0.58, 0.95, vnoise(c) * 0.6 + vnoise(c * 2.1 + 3.7) * 0.4) * (0.3 + uWind);
     // Dust is kicked up from the floor and thins towards the rim.
     d *= 0.6 + 0.8 * exp(-max(p.y, 0.0) / 6.0);
-    return d * uDensity * (1.0 - smoothstep(uRimY - 6.0, uRimY + 1.0, p.y));
+    // Dust hangs in the slot only; out over the lake the air is clear.
+    return d * uDensity * (1.0 - smoothstep(uRimY - 6.0, uRimY + 1.0, p.y)) * (1.0 - smoothstep(uLength - 5.0, uLength + 1.0, p.z));
   }
   void main() {
     vec3 world = worldAt(vUv);
@@ -285,6 +287,27 @@ const FINAL_FRAG = /* glsl */ `
   }
 `;
 
+/** Scene colour plus linear view depth, for the water to look through. */
+const COPY_FRAG = /* glsl */ `
+  uniform sampler2D tScene;
+  uniform sampler2D tDepth;
+  uniform float uNear;
+  uniform float uFar;
+  varying vec2 vUv;
+  void main() {
+    float z = texture2D(tDepth, vUv).r * 2.0 - 1.0;
+    float viewZ = 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+    gl_FragColor = vec4(texture2D(tScene, vUv).rgb, viewZ);
+  }
+`;
+
+/** What the pipeline needs to draw a water surface after the opaque scene. */
+export interface WaterLayer {
+  scene: THREE.Scene;
+  material: THREE.ShaderMaterial;
+  y: number;
+}
+
 export interface PipelineOptions {
   volumeScale: number;
   volumeSteps: number;
@@ -316,6 +339,15 @@ export class CanyonPipeline {
   private readonly dof: FullScreenQuad;
   private readonly final: FullScreenQuad;
   private readonly bloom: UnrealBloomPass;
+  private readonly copy: FullScreenQuad;
+  private refractTarget!: THREE.WebGLRenderTarget;
+  private reflectTarget!: THREE.WebGLRenderTarget;
+  private readonly mirror = new THREE.PerspectiveCamera();
+  /** Water drawn over the opaque scene, when there is a lake in view. */
+  water: WaterLayer | null = null;
+  waterActive = false;
+  /** Objects left out of the mirrored view (particles that only live in the slot). */
+  hideInReflection: THREE.Object3D[] = [];
   private readonly prevViewProj = new THREE.Matrix4();
   private opts: PipelineOptions;
   private width = 1;
@@ -385,6 +417,7 @@ export class CanyonPipeline {
       tColor: { value: null }, toneMappingExposure: { value: 1 }, uTone: { value: 1 }, uVignette: { value: 0.55 },
       uGrain: { value: 0.018 }, uTime: { value: 0 }, uLook: { value: new THREE.Vector2(1.35, 1.4) }, uAspect: { value: new THREE.Vector2(1, 1) }, uHalfFov: { value: 0.6 },
     }));
+    this.copy = new FullScreenQuad(mat(COPY_FRAG, { tScene: { value: null }, tDepth: { value: null }, uNear: { value: 0.05 }, uFar: { value: 900 } }));
     this.lumaTarget = new THREE.WebGLRenderTarget(128, 128, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
     this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.025, 0.35, 3.0);
     this.createTargets();
@@ -394,7 +427,7 @@ export class CanyonPipeline {
   get volumeUniforms() { return (this.volume.material as THREE.ShaderMaterial).uniforms; }
 
   private createTargets() {
-    for (const t of [this.sceneTarget, this.rawTarget, this.compositeTarget, this.dofTarget, ...this.history]) t?.dispose();
+    for (const t of [this.sceneTarget, this.rawTarget, this.compositeTarget, this.dofTarget, this.refractTarget, this.reflectTarget, ...this.history]) t?.dispose();
     const depthTexture = new THREE.DepthTexture(1, 1, THREE.FloatType);
     this.sceneTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthTexture, samples: this.opts.samples });
     const half = { type: THREE.HalfFloatType, depthBuffer: false };
@@ -402,6 +435,8 @@ export class CanyonPipeline {
     this.history = [new THREE.WebGLRenderTarget(1, 1, half), new THREE.WebGLRenderTarget(1, 1, half)];
     this.compositeTarget = new THREE.WebGLRenderTarget(1, 1, half);
     this.dofTarget = new THREE.WebGLRenderTarget(1, 1, half);
+    this.refractTarget = new THREE.WebGLRenderTarget(1, 1, half);
+    this.reflectTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
     this.setSize(this.width, this.height);
   }
 
@@ -438,6 +473,8 @@ export class CanyonPipeline {
     this.sceneTarget.setSize(w, h);
     this.compositeTarget.setSize(w, h);
     this.dofTarget.setSize(w, h);
+    this.refractTarget.setSize(w, h);
+    this.reflectTarget.setSize(Math.max(1, Math.round(w * 0.5)), Math.max(1, Math.round(h * 0.5)));
     const vw = Math.max(1, Math.round(w * this.opts.volumeScale)), vh = Math.max(1, Math.round(h * this.opts.volumeScale));
     this.rawTarget.setSize(vw, vh);
     for (const t of this.history) t.setSize(vw, vh);
@@ -494,13 +531,74 @@ export class CanyonPipeline {
     return (cocInf / 0.024) * this.height * this.renderer.getPixelRatio();
   }
 
+  /** Mirror the view in the water plane (oblique near plane, after three's Reflector). */
+  private renderReflection(scene: THREE.Scene, camera: THREE.PerspectiveCamera, water: WaterLayer) {
+    const u = water.material.uniforms;
+    const camPos = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+    if (camPos.y <= water.y + 0.01) { u.uHasReflect.value = 0; return; }
+    const normal = new THREE.Vector3(0, 1, 0);
+    const planePos = new THREE.Vector3(camPos.x, water.y, camPos.z);
+    const rot = new THREE.Matrix4().extractRotation(camera.matrixWorld);
+    const view = planePos.clone().sub(camPos).reflect(normal).negate().add(planePos);
+    const look = new THREE.Vector3(0, 0, -1).applyMatrix4(rot).add(camPos);
+    const target = planePos.clone().sub(look).reflect(normal).negate().add(planePos);
+    const m = this.mirror;
+    m.position.copy(view);
+    m.up.set(0, 1, 0).applyMatrix4(rot).reflect(normal);
+    m.lookAt(target);
+    m.near = camera.near; m.far = camera.far;
+    m.updateMatrixWorld();
+    m.projectionMatrix.copy(camera.projectionMatrix);
+    const bias = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+    u.uReflectMatrix.value.copy(bias).multiply(m.projectionMatrix).multiply(m.matrixWorldInverse);
+    // Clip everything under the water out of the mirrored view.
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, planePos).applyMatrix4(m.matrixWorldInverse);
+    const clip = new THREE.Vector4(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
+    const e = m.projectionMatrix.elements;
+    const q = new THREE.Vector4((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
+    clip.multiplyScalar(2 / clip.dot(q));
+    e[2] = clip.x; e[6] = clip.y; e[10] = clip.z + 1 - 0.003; e[14] = clip.w;
+    m.projectionMatrixInverse.copy(m.projectionMatrix).invert();
+    const hidden = this.hideInReflection.filter(o => o.visible);
+    for (const o of hidden) o.visible = false;
+    const r = this.renderer;
+    r.setRenderTarget(this.reflectTarget);
+    r.clear();
+    r.render(scene, m);
+    for (const o of hidden) o.visible = true;
+    u.tReflect.value = this.reflectTarget.texture;
+    u.uHasReflect.value = 1;
+  }
+
+  /** Draw the water over the opaque scene, looking through a copy of it. */
+  private renderWater(camera: THREE.PerspectiveCamera, water: WaterLayer) {
+    const r = this.renderer;
+    const c = (this.copy.material as THREE.ShaderMaterial).uniforms;
+    c.tScene.value = this.sceneTarget.texture;
+    c.tDepth.value = this.sceneTarget.depthTexture;
+    c.uNear.value = camera.near; c.uFar.value = camera.far;
+    r.setRenderTarget(this.refractTarget);
+    this.copy.render(r);
+    const u = water.material.uniforms;
+    u.tRefract.value = this.refractTarget.texture;
+    u.uResolution.value.set(this.sceneTarget.width, this.sceneTarget.height);
+    r.setRenderTarget(this.sceneTarget);
+    const auto = r.autoClear;
+    r.autoClear = false;
+    r.render(water.scene, camera);
+    r.autoClear = auto;
+  }
+
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, dt = 1 / 60) {
     const r = this.renderer;
     const set = (q: FullScreenQuad) => (q.material as THREE.ShaderMaterial).uniforms;
     this.frame++;
+    const water = this.waterActive ? this.water : null;
+    if (water) this.renderReflection(scene, camera, water);
     r.setRenderTarget(this.sceneTarget);
     r.clear();
     r.render(scene, camera);
+    if (water) this.renderWater(camera, water);
 
     // --- volumetric light -------------------------------------------------
     for (const q of [this.volume, this.temporal]) {
