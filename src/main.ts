@@ -91,7 +91,7 @@ async function boot() {
   sand.setCount(QUALITY[quality].sand);
   const particles = [dust, sand];
 
-  const pipeline = new CanyonPipeline(renderer, shared, { ...QUALITY[quality], samples: quality === 'low' ? 0 : 4 });
+  const pipeline = new CanyonPipeline(renderer, shared, { ...QUALITY[quality], samples: 4 });
 
   // --- light -------------------------------------------------------------
   const timeInput = $<HTMLInputElement>('time'), windInput = $<HTMLInputElement>('wind'), pathInput = $<HTMLInputElement>('path');
@@ -219,7 +219,7 @@ async function boot() {
     terrain.setDetail(QUALITY[q].terrain);
     dust.setCount(QUALITY[q].dust);
     sand.setCount(QUALITY[q].sand);
-    pipeline.setOptions({ ...QUALITY[q], samples: q === 'low' ? 0 : 4 });
+    pipeline.setOptions({ ...QUALITY[q], samples: 4 });
     resize();
     sunDirty = true;
   }
