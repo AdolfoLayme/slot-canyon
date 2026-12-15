@@ -1,16 +1,18 @@
 import * as THREE from 'three';
 import './style.css';
-import { Canyon, type WallGeometry, type FloorGeometry } from './canyon/generator';
+import { Canyon } from './canyon/generator';
 import { CameraRig, type CameraMode } from './camera';
 import { CanyonAudio } from './audio';
 import { QUALITY, defaultQuality, pixelRatioFor, type Quality } from './quality';
-import { formatHour, hourFromSlider, phaseName, sunAt, type SunState } from './sun';
-import { createSharedUniforms, createFloorMaterial, createWallMaterial } from './scene/materials';
+import { formatHour, hourFromSlider, phaseName, type SunState } from './sun';
+import { lightAt } from './light/model';
+import { bakeBlend, loadBake } from './light/bake';
+import { createSharedUniforms, createFloorMaterial, createSkyMaterial, createWallMaterial } from './scene/materials';
 import { loadSet } from './scene/textures';
-import { createSky } from './scene/sky';
+import { Terrain } from './scene/terrain';
 import { createDust } from './scene/dust';
-import { createBeamSand } from './scene/beamSand';
-import { CanyonPipeline, SUN_LAYER } from './render/pipeline';
+import { chooseSources, createSandStreams } from './scene/sandStreams';
+import { CanyonPipeline } from './render/pipeline';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const host = $<HTMLDivElement>('scene');
@@ -29,9 +31,9 @@ function showFallback() {
 }
 
 if (!webglAvailable()) showFallback();
-else requestAnimationFrame(() => setTimeout(boot, 30));
+else requestAnimationFrame(() => setTimeout(() => { boot().catch(err => { console.error(err); showFallback(); }); }, 30));
 
-function boot() {
+async function boot() {
   let renderer: THREE.WebGLRenderer;
   try {
     renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: new URLSearchParams(location.search).has('capture') });
@@ -42,8 +44,8 @@ function boot() {
   let quality: Quality = (params.get('quality') as Quality) in QUALITY ? (params.get('quality') as Quality) : defaultQuality(window.innerWidth, window.devicePixelRatio, coarse);
 
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1;
+  // Tone mapping, exposure and display encoding happen in the pipeline's last pass.
+  renderer.toneMapping = THREE.NoToneMapping;
   renderer.setPixelRatio(pixelRatioFor(quality, window.devicePixelRatio));
   host.appendChild(renderer.domElement);
   renderer.domElement.addEventListener('webglcontextlost', e => { e.preventDefault(); showFallback(); });
@@ -54,81 +56,45 @@ function boot() {
   const shared = createSharedUniforms(canyon.height, canyon.length);
   const manager = new THREE.LoadingManager();
   const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  const wallA = loadSet('wallA', aniso, manager), wallB = loadSet('wallB', aniso, manager), sand = loadSet('sand', aniso, manager);
-  const wallMaterial = createWallMaterial(wallA, wallB, shared);
-  const floorMaterial = createFloorMaterial(sand, shared);
+  const wallA = loadSet('wallA', aniso, manager), wallB = loadSet('wallB', aniso, manager), sandSet = loadSet('sand', aniso, manager);
+  const bake = await loadBake(canyon.seed, canyon.length, canyon.height).catch(() => null);
+  shared.uHasBake.value = bake ? 1 : 0;
+  shared.uBakeCount.value = bake?.hours.length ?? 1;
+  const wallMaterial = createWallMaterial(wallA, wallB, bake?.walls[0] ?? null, shared);
+  const wallMaterialR = createWallMaterial(wallA, wallB, bake?.walls[1] ?? null, shared);
+  const floorMaterial = createFloorMaterial(sandSet, bake?.floor ?? null, shared);
 
-  const sky = createSky();
-  scene.add(sky.mesh);
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(400, 32, 16), createSkyMaterial(shared));
+  sky.frustumCulled = false;
+  sky.renderOrder = -1;
+  scene.add(sky);
 
   // --- geometry --------------------------------------------------------
-  const wallMeshes: THREE.Mesh[] = [];
-  let floorMesh: THREE.Mesh | null = null;
-  function wallGeometry(w: WallGeometry) {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(w.position, 3));
-    g.setAttribute('aUv', new THREE.BufferAttribute(w.uv, 2));
-    g.setAttribute('aStrata', new THREE.BufferAttribute(w.strata, 1));
-    g.setAttribute('aSky', new THREE.BufferAttribute(w.sky, 1));
-    g.setAttribute('aGroove', new THREE.BufferAttribute(w.groove, 1));
-    g.setIndex(new THREE.BufferAttribute(w.index, 1));
-    g.computeVertexNormals();
-    g.computeBoundingSphere();
-    return g;
-  }
-  function floorGeometry(f: FloorGeometry) {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(f.position, 3));
-    g.setAttribute('aUv', new THREE.BufferAttribute(f.uv, 2));
-    g.setAttribute('aSky', new THREE.BufferAttribute(f.sky, 1));
-    g.setIndex(new THREE.BufferAttribute(f.index, 1));
-    g.computeVertexNormals();
-    return g;
-  }
+  const terrain = new Terrain(canyon, [wallMaterial, wallMaterialR], floorMaterial);
+  scene.add(terrain.group);
+  terrain.setDetail(QUALITY[quality].terrain);
   const box = new THREE.Box3();
-  function buildGeometry() {
-    for (const m of wallMeshes) { scene.remove(m); m.geometry.dispose(); }
-    wallMeshes.length = 0;
-    for (const w of canyon.buildWalls(QUALITY[quality].wall)) {
-      const mesh = new THREE.Mesh(wallGeometry(w), wallMaterial);
-      mesh.layers.enable(SUN_LAYER);
-      scene.add(mesh);
-      wallMeshes.push(mesh);
-    }
-    if (!floorMesh) {
-      floorMesh = new THREE.Mesh(floorGeometry(canyon.buildFloor(3, 22)), floorMaterial);
-      scene.add(floorMesh);
-    }
-    box.makeEmpty();
-    for (let z = 0; z <= canyon.length; z += 2) {
-      for (const y of [-1, canyon.height + 2.2]) {
-        const b = canyon.bounds(z, Math.min(y, canyon.height));
-        box.expandByPoint(new THREE.Vector3(b.left - 1.4, y, z));
-        box.expandByPoint(new THREE.Vector3(b.right + 1.4, y, z));
-      }
+  for (let z = 0; z <= canyon.length; z += 2) {
+    for (const y of [-1, canyon.height + 2.2]) {
+      const b = canyon.bounds(z, Math.min(y, canyon.height));
+      box.expandByPoint(new THREE.Vector3(b.left - 1.4, y, z));
+      box.expandByPoint(new THREE.Vector3(b.right + 1.4, y, z));
     }
   }
-  buildGeometry();
 
   const dust = createDust(canyon, shared, QUALITY.high.dust);
   scene.add(dust.points);
   dust.setCount(QUALITY[quality].dust);
-  const beamSand = createBeamSand(shared, QUALITY.high.beamSand);
-  scene.add(beamSand.points);
-  beamSand.setCount(QUALITY[quality].beamSand);
-
-  // Warm pools of bounce light where beams land on the sand.
-  const poolLights = Array.from({ length: 5 }, () => {
-    const l = new THREE.PointLight(0xffb070, 0, 9, 2);
-    scene.add(l);
-    return l;
-  });
+  const sand = createSandStreams(canyon, shared, QUALITY.high.sand);
+  scene.add(sand.points);
+  sand.setCount(QUALITY[quality].sand);
+  const particles = [dust, sand];
 
   const pipeline = new CanyonPipeline(renderer, shared, { ...QUALITY[quality], samples: quality === 'low' ? 0 : 4 });
 
   // --- light -------------------------------------------------------------
   const timeInput = $<HTMLInputElement>('time'), windInput = $<HTMLInputElement>('wind'), pathInput = $<HTMLInputElement>('path');
-  let sun: SunState = sunAt(12);
+  let sun: SunState = lightAt(12).sun;
   let spots: { z: number; x: number; start: number; end: number }[] = [];
   const sunDir = new THREE.Vector3();
   let sunDirty = true;
@@ -136,61 +102,52 @@ function boot() {
 
   function updateLight() {
     const hour = hourFromSlider(Number(timeInput.value) / 1000);
-    sun = sunAt(hour);
+    const L = lightAt(hour);
+    sun = L.sun;
     sunDir.set(...sun.direction);
     const sunColor = new THREE.Color(...sun.color);
     const el = sun.elevation;
-    const day = THREE.MathUtils.smoothstep(Math.sin(el), -0.02, 0.4);
-    const sunIrr = 7.5 * sun.intensity;
     shared.uSunDir.value.copy(sunDir);
-    shared.uSunColor.value.copy(sunColor).multiplyScalar(sunIrr);
-    const skyTint = new THREE.Color(0.55, 0.68, 1.0).lerp(new THREE.Color(1.0, 0.62, 0.42), 1 - day);
-    shared.uSkyIrr.value.copy(skyTint).multiplyScalar(0.35 + 1.25 * day);
-    shared.uBounce.value = sunIrr * (0.13 + 0.3 * Math.sin(Math.max(el, 0)));
-    shared.uBounceTop.value.setRGB(1.0, 0.7, 0.32).multiply(sunColor);
-    shared.uBounceDeep.value.setRGB(1.0, 0.33, 0.1).multiply(sunColor);
-    shared.uFill.value.setRGB(0.035, 0.012, 0.016).lerp(new THREE.Color(0.09, 0.03, 0.02), 1 - day);
-    const skyU = sky.material.uniforms;
-    skyU.uSunDir.value.copy(sunDir);
-    skyU.uSunColor.value.copy(sunColor).multiplyScalar(0.6 + 1.4 * sun.intensity);
-    skyU.uDay.value = day;
-    skyU.uGain.value = 0.8 + 1.6 * day;
-    const vu = pipeline.volumeUniforms;
+    shared.uSunColor.value.setRGB(...L.sunIrr);
+    shared.uSkyZenith.value.setRGB(...L.skyZenith);
+    shared.uSkyHorizon.value.setRGB(...L.skyHorizon);
+    shared.uSunTint.value.copy(sunColor);
+    shared.uSunStrength.value = sun.intensity;
+    const blend = bakeBlend(hour);
+    shared.uBakeBlend.value.set(blend.k0, blend.k1, blend.t);
+    shared.uAmbient.value.setRGB(0.5, 0.2, 0.1).multiplyScalar(0.06 * L.sunIrr[1] + 0.02);
     // Low sun skims the upper walls; only a high sun drives long shafts through the dust.
     beamDust = 0.35 + 0.65 * THREE.MathUtils.smoothstep(el, 0.17, 0.85);
+    // Dust in the shade glows faintly with the slot's own bounce light and the sky.
+    const amb = pipeline.volumeUniforms.uAmbientIn.value;
+    amb.setRGB(L.sunIrr[0] * 0.6 + L.skyZenith[0] * 2, L.sunIrr[1] * 0.3 + L.skyZenith[1] * 2, L.sunIrr[2] * 0.15 + L.skyZenith[2] * 2).multiplyScalar(0.004);
+    for (const p of particles) p.material.uniforms.uAmbient.value.copy(amb).multiplyScalar(0.5);
     updateWind();
-    vu.uHaze.value.copy(shared.uBounceDeep.value).multiplyScalar(shared.uBounce.value * 0.004);
-    // Exposure follows the light reaching the slot, like a photographer metering the walls.
-    const level = shared.uBounce.value * 0.32 + (0.35 + 1.25 * day) * 0.05 + 0.03;
-    pipeline.exposure = Math.min(3.1 / level, 7.5);
 
     spots = canyon.beamSpots(sun.direction, 0.5);
-    const ranked = [...spots].sort((a, b) => (b.end - b.start) - (a.end - a.start));
-    poolLights.forEach((l, i) => {
-      const s = ranked[i];
-      if (!s) { l.intensity = 0; return; }
-      l.position.set(s.x, canyon.floorY(s.z) + 0.5, s.z);
-      l.color.copy(sunColor).multiply(new THREE.Color(1.0, 0.62, 0.36));
-      l.intensity = sunIrr * Math.min(1.4, 0.35 + (s.end - s.start) * 0.4) * 0.9;
-    });
-    // Falling sand rides the widest beams, from the floor up to the crack.
-    beamSand.setColumns(ranked.slice(0, 4).map(s => {
-      const floor = canyon.floorY(s.z);
-      const len = (canyon.height - floor) / Math.max(sunDir.y, 0.2);
-      return { start: new THREE.Vector3(s.x, floor + 0.05, s.z), length: len, width: 0.22 + Math.min(s.end - s.start, 1.5) * 0.25 };
-    }));
+    placeStreams();
     $('time-out').textContent = `${formatHour(hour)} · ${phaseName(hour)}`;
     $('clock').textContent = formatHour(hour);
     nextBeam.disabled = prevBeam.disabled = spots.length === 0;
     sunDirty = true;
   }
 
+  // Sand pours through the widest beams, then from ledges near the camera;
+  // the wind decides how many streams are falling.
+  let streamZ = -1e9;
+  function placeStreams() {
+    const v = Number(windInput.value) / 100;
+    const ranked = [...spots].sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, 2);
+    streamZ = camera.position.z;
+    sand.setSources(chooseSources(canyon, ranked.map(s => ({ z: (s.start + s.end) / 2, x: s.x })), streamZ, Math.round(2 + v * 10)));
+  }
+
   function updateWind() {
     const v = Number(windInput.value) / 100;
+    if (spots) placeStreams();
     shared.uWind.value = v;
-    pipeline.volumeUniforms.uDensity.value = (0.24 + v * 0.36) * beamDust;
-    dust.material.uniforms.uBright.value = 0.6 + v * 0.8;
-    beamSand.material.uniforms.uBright.value = 0.5 + v * 0.9;
+    pipeline.volumeUniforms.uDensity.value = (0.0002 + v * 0.0012) * beamDust;
+    dust.material.uniforms.uBright.value = 0.7 + v * 0.6;
     audio.setWind(v);
     $('wind-out').textContent = v < 0.08 ? 'Still' : v < 0.4 ? 'Breeze' : v < 0.75 ? 'Gusty' : 'Strong';
   }
@@ -221,11 +178,10 @@ function boot() {
   reduceQuery.addEventListener('change', () => {
     rig.reducedMotion = reduceQuery.matches;
     if (reduceQuery.matches) rig.tour = false;
-    dust.material.uniforms.uMotion.value = reduceQuery.matches ? 0.3 : 1;
-    beamSand.material.uniforms.uMotion.value = reduceQuery.matches ? 0.3 : 1;
+    for (const p of particles) p.material.uniforms.uMotion.value = reduceQuery.matches ? 0.3 : 1;
     syncTour();
   });
-  if (reduceQuery.matches) { dust.material.uniforms.uMotion.value = 0.3; beamSand.material.uniforms.uMotion.value = 0.3; }
+  if (reduceQuery.matches) for (const p of particles) p.material.uniforms.uMotion.value = 0.3;
   syncTour();
 
   timeInput.addEventListener('input', updateLight);
@@ -251,19 +207,17 @@ function boot() {
 
   const toneButton = $<HTMLButtonElement>('tonemap');
   toneButton.addEventListener('click', () => {
-    const agx = renderer.toneMapping !== THREE.AgXToneMapping;
-    // AgX keeps more highlight detail but reads paler; ACES is closer to slide-film photos of the slot.
-    renderer.toneMapping = agx ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping;
-    toneButton.textContent = agx ? 'AgX' : 'ACES';
+    pipeline.toneMapping = pipeline.toneMapping === 'agx' ? 'aces' : 'agx';
+    toneButton.textContent = pipeline.toneMapping === 'agx' ? 'AgX' : 'ACES';
   });
 
   function setQuality(q: Quality) {
     if (q === quality) return;
     quality = q;
     document.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach(o => o.setAttribute('aria-pressed', String(o.dataset.quality === q)));
-    buildGeometry();
+    terrain.setDetail(QUALITY[q].terrain);
     dust.setCount(QUALITY[q].dust);
-    beamSand.setCount(QUALITY[q].beamSand);
+    sand.setCount(QUALITY[q].sand);
     pipeline.setOptions({ ...QUALITY[q], samples: q === 'low' ? 0 : 4 });
     resize();
     sunDirty = true;
@@ -288,11 +242,11 @@ function boot() {
     renderer.setPixelRatio(pixelRatioFor(quality, window.devicePixelRatio));
     renderer.setSize(w, h, false);
     camera.aspect = w / Math.max(h, 1);
-    camera.fov = camera.aspect < 0.8 ? 76 : 64;
+    // Wide lens like the classic slot photos: about 16 mm full-frame, wider still on a phone held upright.
+    camera.fov = camera.aspect < 0.8 ? 90 : 72;
     camera.updateProjectionMatrix();
     pipeline.setSize(w, h);
-    dust.material.uniforms.uViewportH.value = h * renderer.getPixelRatio();
-    beamSand.material.uniforms.uViewport.value.set(w * renderer.getPixelRatio(), h * renderer.getPixelRatio());
+    for (const p of particles) p.material.uniforms.uViewportH.value = h * renderer.getPixelRatio();
   }
   new ResizeObserver(resize).observe(host);
   window.addEventListener('resize', resize);
@@ -306,6 +260,21 @@ function boot() {
   function onDpr() { resize(); watchDpr(); }
   watchDpr();
   resize();
+
+  // Auto-focus: distance to the rock along the centre of the view.
+  const fwd = new THREE.Vector3();
+  function focusDistance(): number {
+    camera.getWorldDirection(fwd);
+    const p = camera.position;
+    for (let t = 0.3; t < 40; t *= 1.08) {
+      const x = p.x + fwd.x * t, y = p.y + fwd.y * t, z = p.z + fwd.z * t;
+      if (y > canyon.height || z < 0 || z > canyon.length) return Math.max(t, 3);
+      if (y < canyon.floorY(z)) return t;
+      const b = canyon.bounds(z, y);
+      if (x < b.left || x > b.right) return t;
+    }
+    return 40;
+  }
 
   const hint = $('hint');
   renderer.domElement.addEventListener('pointerdown', () => hint.classList.add('hidden'), { once: true });
@@ -325,8 +294,16 @@ function boot() {
     time += dt;
     shared.uTime.value = time;
     rig.update(dt);
+    shared.uCamPos.value.copy(camera.position);
+    terrain.update(camera.position.z);
     if (sunDirty) { pipeline.updateSun(scene, sunDir, box); sunDirty = false; }
-    pipeline.render(scene, camera);
+    pipeline.focus = focusDistance();
+    if (Math.abs(camera.position.z - streamZ) > 8) placeStreams();
+    for (const p of particles) {
+      p.material.uniforms.uFocus.value = pipeline.focus;
+      p.material.uniforms.uAperture.value = pipeline.cocPixels(camera);
+    }
+    pipeline.render(scene, camera, dt);
     rendered++;
     if (rendered === 3) loading.classList.add('done');
   }
@@ -342,13 +319,14 @@ function boot() {
       setQuality,
       /** Stop the loop so a capture can be taken from a still canvas. */
       freeze(on: boolean) { const was = frozen; frozen = on; if (was && !on) { last = performance.now(); requestAnimationFrame(frame); } },
-      setTime(v: number) { timeInput.value = String(Math.round(v * 1000)); updateLight(); },
-      goToZ(z: number) { rig.goTo(rig.sForZ(z), true); },
-      look: (yaw: number, pitch: number) => rig.setLook(yaw, pitch),
+      setTime(v: number) { timeInput.value = String(Math.round(v * 1000)); updateLight(); pipeline.reset(); },
+      goToZ(z: number) { rig.goTo(rig.sForZ(z), true); pipeline.reset(); },
+      look: (yaw: number, pitch: number) => { rig.setLook(yaw, pitch); pipeline.reset(); },
       setTour: (on: boolean) => { rig.tour = on; syncTour(); },
       setMode: (m: CameraMode) => document.querySelector<HTMLButtonElement>(`[data-mode="${m}"]`)?.click(),
       spots: () => spots,
       canyon,
+      terrain,
       renderer,
       shared,
       pipeline,
