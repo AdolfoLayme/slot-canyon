@@ -109,12 +109,12 @@ function createWaterMaterial(shared: SharedUniforms, waterY: number): THREE.Shad
         }
         float NoV = max(dot(N, V), 0.0);
         float F = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
-        F *= smoothstep(0.0, 0.03, thick);
+        F *= smoothstep(0.0, 0.06, thick);
         vec3 col = mix(water, refl, F);
         // Sun glint where a beam falls on the water.
         vec3 H = normalize(V + uSunDir);
         float spec = D_GGX(max(dot(N, H), 0.0), 0.05) * (0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0)) / max(4.0 * NoV, 0.05);
-        col += uSunColor * min(spec, 300.0) * max(dot(N, uSunDir), 0.0) * smoothstep(0.0, 0.02, thick) * sunVisibility(vWorld + vec3(0.0, 0.02, 0.0));
+        col += uSunColor * min(spec, 60.0) * max(dot(N, uSunDir), 0.0) * smoothstep(0.04, 0.2, thick) * sunVisibilityPCF(vWorld + vec3(0.0, 0.05, 0.0) + uSunDir * 0.1);
         // Soft edge where the stream laps onto the sand.
         float alpha = smoothstep(0.0, 0.012, thick);
         gl_FragColor = vec4(col, alpha);
@@ -132,6 +132,7 @@ function createStoneMaterial(rock: PbrSet, bake: BakeSurface | null, shared: Sha
       tBakeDir: { value: bake?.dir ?? null },
       uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
       uBakeScale: { value: new THREE.Vector2(0.5, 1) },
+      uBakeMinRow: { value: 0 },
       uWaterY: { value: waterY },
     },
     vertexShader: /* glsl */ `
@@ -210,6 +211,7 @@ function createGrassMaterial(bake: BakeSurface | null, shared: SharedUniforms): 
       tBakeDir: { value: bake?.dir ?? null },
       uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
       uBakeScale: { value: new THREE.Vector2(0.5, 1) },
+      uBakeMinRow: { value: 0 },
     },
     vertexShader: /* glsl */ `
       attribute vec3 iColor;

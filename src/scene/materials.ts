@@ -85,6 +85,7 @@ uniform sampler2D tBake;
 uniform sampler2D tBakeDir;
 uniform vec2 uBakeSize;
 uniform vec2 uBakeScale;
+uniform float uBakeMinRow;
 uniform float uTime;
 uniform float uWind;
 varying vec3 vWorld;
@@ -93,7 +94,7 @@ varying vec2 vGrid;
 
 /** Multi-bounce irradiance from the offline bake, blended between two hours. */
 vec3 bakedIrradiance() {
-  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0), uBakeSize - 1.0);
+  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0, uBakeMinRow), uBakeSize - 1.0);
   float u = (g.x + 0.5) / uBakeSize.x;
   float v0 = (uBakeBlend.x * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
   float v1 = (uBakeBlend.y * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
@@ -106,7 +107,7 @@ vec3 bakedIrradiance() {
  * under it, from the baked direction the light mostly arrives from.
  */
 float bakedRelief(vec3 N, vec3 Ng) {
-  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0), uBakeSize - 1.0);
+  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0, uBakeMinRow), uBakeSize - 1.0);
   float u = (g.x + 0.5) / uBakeSize.x;
   float v0 = (uBakeBlend.x * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
   float v1 = (uBakeBlend.y * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
@@ -146,6 +147,8 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
       tBakeDir: { value: bake?.dir ?? null },
       uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
       uBakeScale: { value: new THREE.Vector2(0.5, 0.5) },
+      // Wall samples below the sand read light leaking under it: start at 1 m.
+      uBakeMinRow: { value: 0.5 * 1.9 * 5 },
       uDispAmp: { value: 0.02 },
       uDispScale: { value: 0.42 },
       uNormalScale: { value: 0.3 },
@@ -246,7 +249,9 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
 
         // The shadow caster is the smooth baked mesh; step clear of the carved
         // relief (and towards the sun) so the relief never shadows itself in stripes.
-        float vis = sunVisibilityPCF(vWorld + Ng * 0.07 + uSunDir * 0.12);
+        // The sharp lips drawn up close stand a few centimetres proud of the
+        // coarser shadow caster, so step further out before testing.
+        float vis = sunVisibilityPCF(vWorld + Ng * 0.13 + uSunDir * 0.22);
         vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
         // Bounce light arrives mostly from the sunlit rock around the crack:
         // bumps facing up-slot catch a little more of it.
@@ -281,6 +286,7 @@ export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shar
       tBakeDir: { value: bake?.dir ?? null },
       uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
       uBakeScale: { value: new THREE.Vector2(0.5, 1) },
+      uBakeMinRow: { value: 0 },
       uDispAmp: { value: 0.02 },
       uDispScale: { value: 0.6 },
       uWetStart: { value: 1e4 },
