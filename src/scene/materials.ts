@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { NOISE_GLSL, SUN_SHADOW_GLSL, TRIPLANAR_GLSL } from './glsl';
+import { NOISE_GLSL, SLOT_GLSL, SUN_SHADOW_GLSL, TRIPLANAR_GLSL } from './glsl';
 import { DECODE_GLSL } from '../light/bakeFormat';
 import { SKY_GLSL, STRATA_GLSL } from '../light/model';
 import type { PbrSet } from './textures';
@@ -72,6 +72,7 @@ export function createSharedUniforms(rimY: number, length: number): SharedUnifor
 export const COMMON_FRAG = /* glsl */ `
 ${NOISE_GLSL}
 ${SUN_SHADOW_GLSL}
+${SLOT_GLSL}
 ${TRIPLANAR_GLSL}
 ${DECODE_GLSL}
 uniform vec3 uSunDir;
@@ -184,7 +185,6 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
       ${CAUSTIC_GLSL}
       uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tDisp;
       uniform float uDispScale;
-      uniform float uLength;
       uniform float uWaterY;
       uniform float uWetStart;
       uniform float uNormalScale;
@@ -249,9 +249,8 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
 
         // The shadow caster is the smooth baked mesh; step clear of the carved
         // relief (and towards the sun) so the relief never shadows itself in stripes.
-        // The sharp lips drawn up close stand a few centimetres proud of the
-        // coarser shadow caster, so step further out before testing.
-        float vis = sunVisibilityPCF(vWorld + Ng * 0.13 + uSunDir * 0.22);
+        float vis = sunVisibilityPCF(vWorld + Ng * 0.06 + uSunDir * 0.05);
+        if (vis > 0.0) vis *= slotOpen(vWorld + Ng * 0.05, uSunDir);
         vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
         // Bounce light arrives mostly from the sunlit rock around the crack:
         // bumps facing up-slot catch a little more of it.
@@ -377,6 +376,7 @@ export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shar
         albedo *= mix(1.0, 0.5, wet);
         albedo = mix(albedo, albedo * vec3(0.8, 0.95, 0.85), smoothstep(0.0, 0.15, depth) * wetZone * 0.6);
         float vis = sunVisibilityPCF(p + vec3(0.0, 0.05, 0.0) + uSunDir * 0.08);
+        if (vis > 0.0) vis *= slotOpen(p + vec3(0.0, 0.05, 0.0), uSunDir);
         vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
         // The floor sits deepest in the slot, under the overhangs: it sees less
         // of the bright rock near the crack than the walls' upturned faces do.

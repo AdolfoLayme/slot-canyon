@@ -185,6 +185,7 @@ function createStoneMaterial(rock: PbrSet, bake: BakeSurface | null, shared: Sha
         // Contact shadow: the underside sits in the sand.
         float ao = smoothstep(-0.95, 0.2, vLocalY);
         float vis = sunVisibilityPCF(p + Ng * 0.04 + uSunDir * 0.06);
+        if (vis > 0.0) vis *= slotOpen(p + Ng * 0.04, uSunDir);
         vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
         vec3 indirect = bakedIrradiance() * ao * (0.55 + 0.45 * N.y);
         vec3 col = albedo / 3.14159 * (direct + indirect);
@@ -247,7 +248,7 @@ function createGrassMaterial(bake: BakeSurface | null, shared: SharedUniforms): 
         vec3 N = normalize(vNormal);
         if (!gl_FrontFacing) N = -N;
         vec3 albedo = mix(vColor * 0.45, vColor * vec3(1.15, 1.1, 0.7), vH);
-        float vis = sunVisibilityPCF(vWorld + vec3(0.0, 0.05, 0.0) + uSunDir * 0.06);
+        float vis = sunVisibilityPCF(vWorld + vec3(0.0, 0.05, 0.0) + uSunDir * 0.06) * slotOpen(vWorld + vec3(0.0, 0.05, 0.0), uSunDir);
         float NoL = dot(N, uSunDir);
         // Thin leaves: light that comes through from behind glows yellow-green.
         vec3 direct = uSunColor * (max(NoL, 0.0) + max(-NoL, 0.0) * vec3(0.55, 0.65, 0.2)) * vis;

@@ -8,7 +8,7 @@ import { PARTICLE_FRAG_GLSL, PARTICLE_VERT_GLSL } from './particles';
 export const DUST_SPAN = 26;
 
 export function boundsTexture(canyon: Canyon): THREE.DataTexture {
-  const zCount = 512, yCount = 48;
+  const zCount = 640, yCount = 128;
   const table = canyon.boundsTable(zCount, yCount);
   const half = new Uint16Array(table.length);
   for (let i = 0; i < table.length; i++) half[i] = THREE.DataUtils.toHalfFloat(table[i]);

@@ -114,3 +114,28 @@ vec3 triNormal(sampler2D t, vec3 p, vec3 n, float strength) {
   return normalize(tx.zyx * w.x + ty.xzy * w.y + tz.xyz * w.z);
 }
 `;
+
+/**
+ * Does a ray towards the sun stay inside the slot all the way up to the rim?
+ * The shadow map cannot tell a wall from its own back, so light that would
+ * have to pass through the rock is ruled out here against the slot's shape.
+ */
+export const SLOT_GLSL = /* glsl */ `
+uniform sampler2D uBounds;
+uniform float uLength;
+uniform float uRimY;
+float slotOpen(vec3 p, vec3 sunDir) {
+  if (sunDir.y < 0.03) return 0.0;
+  float reach = max(uRimY - p.y, 0.0) / sunDir.y;
+  float open = 1.0;
+  for (int i = 1; i <= 14; i++) {
+    float k = float(i) / 14.0;
+    vec3 q = p + sunDir * (reach * k * k + 0.12);
+    if (q.y > uRimY - 0.5) break;
+    vec2 b = texture2D(uBounds, vec2(clamp(q.z / uLength, 0.0, 1.0), clamp(q.y / uRimY, 0.0, 1.0))).xy;
+    float out1 = max(b.x - q.x, q.x - b.y);
+    open = min(open, 1.0 - smoothstep(0.12, 0.3, out1));
+  }
+  return open;
+}
+`;
