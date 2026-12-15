@@ -41,12 +41,13 @@ export interface Resolution {
   upPerMetre: number;
 }
 
-export const DEFAULT_OPTIONS: Required<CanyonOptions> = { seed: 20261214, length: 120, height: 26 };
+export const DEFAULT_OPTIONS: Required<CanyonOptions> = { seed: 20261214, length: 100, height: 30 };
 
 // Half-width profile against normalised height t: a sandy V at the floor, a
 // broad belly where flash floods scoured, and a thin crack at the rim.
-const PROFILE_T = [-0.05, 0, 0.1, 0.3, 0.55, 0.78, 0.9, 0.97, 1.0];
-const PROFILE_W = [0.7, 0.78, 1.25, 1.85, 1.6, 1.0, 0.58, 0.42, 0.4];
+// Antelope-like proportions: 30 m tall, 1-3 m wide.
+const PROFILE_T = [-0.05, 0, 0.08, 0.3, 0.55, 0.78, 0.9, 0.97, 1.0];
+const PROFILE_W = [0.55, 0.6, 0.85, 1.2, 1.05, 0.78, 0.52, 0.36, 0.33];
 
 function profile(t: number): number {
   if (t <= PROFILE_T[0]) return PROFILE_W[0];
@@ -70,18 +71,20 @@ export class Canyon {
   private readonly s: number[];
   private readonly phase: number[];
   private readonly amp: number[];
+  private readonly windows: number[];
 
   constructor(options: CanyonOptions = {}) {
     const o = { ...DEFAULT_OPTIONS, ...options };
     this.seed = o.seed >>> 0;
     this.length = o.length;
     this.height = o.height;
-    this.walkStart = 10;
-    this.walkEnd = this.length - 10;
+    this.walkStart = 8;
+    this.walkEnd = this.length - 8;
     const rand = mulberry32(this.seed);
     this.s = Array.from({ length: 12 }, () => Math.floor(rand() * 1e6));
     this.phase = Array.from({ length: 8 }, () => rand() * Math.PI * 2);
     this.amp = [2.6 + rand() * 1.4, 0.9 + rand() * 0.8, 34 + rand() * 18, 13 + rand() * 7];
+    this.windows = [0.22, 0.5, 0.74].map(f => this.length * f + (rand() - 0.5) * 6);
   }
 
   /** Meandering centre line of the floor. */
@@ -95,13 +98,30 @@ export class Canyon {
     return 0.45 * fbm2(z * 0.028, 0.37, this.s[0], 3) + 0.006 * z;
   }
 
+  /** Places where the slot runs nearly plumb under a wider crack: beam windows. */
+  beamWindow(z: number, y = this.height * 0.6): number {
+    // The noon sun leans south, so a straight shaft drifts along +z as it climbs.
+    const lean = Math.tan((14 * Math.PI) / 180);
+    let w = 0;
+    for (const c of this.windows) w = Math.max(w, Math.exp(-(((z - lean * y - c) / 3.2) ** 2)));
+    return w;
+  }
+
   /** Lateral lean of the slot with height: this twist is what makes overhangs. */
   shift(z: number, y: number): number {
     const t = clamp(y / this.height, -0.05, 1);
-    const drift = (0.5 + 1.7 * t) * fbm2(z * 0.033 + 3.1, t * 1.35, this.s[1], 3) * 1.7;
-    const helix = 0.62 * t * Math.sin(z * 0.21 + t * 4.4 + this.phase[2]);
-    const swirl = 0.85 * smoothstep(0.08, 0.35, t) * (1 - smoothstep(0.85, 1, t)) * Math.sin(y * 0.43 + z * 0.13 + this.phase[3] + fbm2(z * 0.05, y * 0.05, this.s[2], 2) * 2.2);
-    return drift + helix + swirl;
+    const drift = (0.4 + 1.4 * t) * fbm2(z * 0.03 + 3.1, t * 1.35, this.s[1], 3) * 1.6;
+    const helix = 0.5 * t * Math.sin(z * 0.19 + t * 4.4 + this.phase[2]);
+    // Flood-carved lobes: the slot snakes sideways as it rises, so each wall
+    // bulges over the other in turn. This is what reads as overlapping waves.
+    const env = smoothstep(0.03, 0.2, t) * (1 - smoothstep(0.9, 1, t));
+    const warp = fbm2(z * 0.045, y * 0.06, this.s[2], 2) * 2.6;
+    const lobes = 1.15 * env * Math.sin(y * 0.78 + z * 0.16 + this.phase[3] + warp)
+      + 0.45 * env * Math.sin(y * 1.9 - z * 0.23 + warp * 1.7);
+    const win = this.beamWindow(z, y);
+    // Inside a window the slot stays plumb above the floor spot the beam lands on.
+    const plumb = this.centerX(z - Math.tan((14 * Math.PI) / 180) * Math.max(y, 0)) - this.centerX(z);
+    return (drift + helix + lobes) * (1 - 0.88 * win) + plumb * win;
   }
 
   /** Half-width of the slot before small-scale erosion grooves. */
@@ -109,12 +129,13 @@ export class Canyon {
     const t = clamp(y / this.height, -0.05, 1);
     let w = profile(t) * (0.74 + 0.52 * (0.5 + 0.5 * fbm2(z * 0.045, t * 1.6, this.s[3], 3)));
     // Scoured alcoves at mid height.
-    const pocket = Math.max(0, fbm2(z * 0.085, y * 0.1, this.s[4], 3) - 0.08) * 2.2;
-    w += pocket * Math.exp(-(((t - 0.42) / 0.26) ** 2));
+    const pocket = Math.max(0, fbm2(z * 0.085, y * 0.1, this.s[4], 3) - 0.1) * 1.3;
+    w += pocket * Math.exp(-(((t - 0.42) / 0.3) ** 2));
     // The crack pinches and opens along the canyon.
-    const crack = 0.55 + 0.95 * (0.5 + 0.5 * noise2(z * 0.11, 2.3, this.s[5]));
+    const crack = 0.6 + 1.0 * (0.5 + 0.5 * noise2(z * 0.11, 2.3, this.s[5]));
     w = lerp(w, w * crack, smoothstep(0.78, 0.97, t));
-    const minimum = t < 0.12 ? 0.48 : lerp(0.48, 0.17, smoothstep(0.12, 0.95, t));
+    w += 0.35 * this.beamWindow(z, y) * smoothstep(0.6, 0.95, t);
+    const minimum = t < 0.08 ? 0.5 : lerp(0.5, 0.17, smoothstep(0.08, 0.95, t));
     return Math.max(w, minimum);
   }
 
