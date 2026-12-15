@@ -10,6 +10,8 @@ export interface SharedUniforms {
   uSunMatrix: { value: THREE.Matrix4 };
   uSunTexel: { value: THREE.Vector2 };
   uSunBias: { value: number };
+  uSunWorldTexel: { value: THREE.Vector2 };
+  uSunRange: { value: number };
   uSunDir: { value: THREE.Vector3 };
   /** Direct sun irradiance (colour times strength). */
   uSunColor: { value: THREE.Color };
@@ -40,6 +42,8 @@ export function createSharedUniforms(rimY: number, length: number): SharedUnifor
     uSunMatrix: { value: new THREE.Matrix4() },
     uSunTexel: { value: new THREE.Vector2(1 / 1024, 1 / 4096) },
     uSunBias: { value: 0.0002 },
+    uSunWorldTexel: { value: new THREE.Vector2(0.02, 0.02) },
+    uSunRange: { value: 100 },
     uSunDir: { value: new THREE.Vector3(0, 1, 0) },
     uSunColor: { value: new THREE.Color(1, 1, 1) },
     uSkyZenith: { value: new THREE.Color(0.1, 0.2, 0.5) },
@@ -105,7 +109,7 @@ float bakedRelief(vec3 N, vec3 Ng) {
   vec4 d = mix(texture2D(tBakeDir, vec2(u, v0)), texture2D(tBakeDir, vec2(u, v1)), uBakeBlend.z);
   vec3 dir = normalize(d.xyz * 2.0 - 1.0);
   float conc = d.a * uHasBake;
-  return max(0.12, 1.0 + 1.8 * conc * (dot(N, dir) - dot(Ng, dir)));
+  return max(0.08, 1.0 + 2.6 * conc * (dot(N, dir) - dot(Ng, dir)));
 }
 `;
 
@@ -138,9 +142,9 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
       tBakeDir: { value: bake?.dir ?? null },
       uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
       uBakeScale: { value: new THREE.Vector2(0.5, 0.5) },
-      uDispAmp: { value: 0.045 },
+      uDispAmp: { value: 0.02 },
       uDispScale: { value: 0.42 },
-      uNormalScale: { value: 0.5 },
+      uNormalScale: { value: 0.3 },
     },
     vertexShader: /* glsl */ `
       ${COMMON_VERT}
@@ -186,7 +190,7 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
         vec3 dA2 = triSample(tADiff, p * 0.09 + 0.5, Ng).rgb;
         vec3 avgA = textureLod(tADiff, vec2(0.5), 12.0).rgb, avgB = textureLod(tBDiff, vec2(0.5), 12.0).rgb;
         vec3 detail = mix(dA / max(avgA, vec3(0.03)), dB / max(avgB, vec3(0.03)), mixB * 0.6);
-        detail *= mix(1.0, dot(dA2 / max(avgA, vec3(0.03)), vec3(0.33)), 0.35);
+        detail *= mix(1.0, dot(dA2 / max(avgA, vec3(0.03)), vec3(0.33)), 0.15);
         float lumD = dot(detail, vec3(0.3, 0.5, 0.2));
         // Bedding: thick colour beds with wavy, cross-bedded laminae inside them.
         float warp = fbm3(vec3(p.z * 0.05, vStrata * 0.12, 1.7));
@@ -195,20 +199,31 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
         float lam = s * 7.0 + sin(p.z * 0.9 + s * 0.8) * 0.35;
         float lamAA = 1.0 - smoothstep(0.35, 0.9, fwidth(lam));
         float laminae = smoothstep(0.55, 1.0, sin(lam * 6.2831) * 0.5 + 0.5) * lamAA;
-        float hair = s * 31.0 + warp * 4.0;
-        float hairAA = 1.0 - smoothstep(0.3, 0.8, fwidth(hair));
-        albedo *= 1.0 - 0.14 * laminae - 0.07 * hairAA * smoothstep(0.7, 1.0, sin(hair * 6.2831));
+        // Hairline laminae: irregular spacing, and only in some beds.
+        float hair = s * 31.0 + warp * 4.0 + fbm3(vec3(p.z * 0.3, s * 0.5, 4.0)) * 6.0;
+        float hairPatch = smoothstep(0.45, 0.7, vnoise(vec3(p.z * 0.11, s * 0.35, 6.0)));
+        float hairAA = (1.0 - smoothstep(0.3, 0.8, fwidth(hair))) * hairPatch;
+        albedo *= 1.0 - 0.08 * laminae - 0.05 * hairAA * smoothstep(0.6, 1.0, sin(hair * 6.2831));
         // Iron staining and paler wind-polished patches.
         float stain = fbm3(vec3(p.x * 0.4, p.y * 0.15, p.z * 0.25));
         albedo *= mix(vec3(1.0), vec3(1.08, 0.92, 0.9), smoothstep(0.55, 0.8, stain));
         albedo *= mix(vec3(1.0), vec3(0.8, 0.7, 0.68), vGroove * 0.5);
         albedo = mix(albedo, albedo * vec3(1.15, 1.08, 1.02), (1.0 - smoothstep(0.3, 2.5, p.y)) * 0.5);
-        albedo *= pow(clamp(lumD, 0.3, 2.0), 0.5) * mix(vec3(1.0), detail / max(lumD, 0.05), 0.3);
+        albedo *= pow(clamp(lumD, 0.3, 2.0), 0.3) * mix(vec3(1.0), detail / max(lumD, 0.05), 0.3);
         albedo = clamp(albedo, 0.0, 0.85);
 
         vec3 nA = triNormal(tANor, pa, Ng, uNormalScale);
         vec3 nB = triNormal(tBNor, pb, Ng, uNormalScale * 0.8);
         vec3 N = normalize(mix(nA, nB, mixB * 0.6));
+        // Wind-laid laminae stand out as fine ridges a few centimetres apart:
+        // bump the normal across them so they catch the light (Mikkelsen 2010).
+        float ridge = (sin(hair * 6.2831) * 0.5 * hairAA + sin(lam * 6.2831) * 0.3 * lamAA) * 0.0005;
+        vec3 dpx = dFdx(p), dpy = dFdy(p);
+        float dhx = dFdx(ridge), dhy = dFdy(ridge);
+        vec3 r1 = cross(dpy, N), r2 = cross(N, dpx);
+        float det = dot(dpx, r1);
+        vec3 grad = (sign(det) * (dhx * r1 + dhy * r2)) / max(abs(det), 1e-8);
+        N = normalize(abs(det) > 1e-10 ? N - grad : N);
         float ao = mix(1.0, triSample(tAArm, pa, Ng).r, 0.8) * (1.0 - 0.25 * vGroove);
 
         // The shadow caster is the smooth baked mesh; step clear of the carved
@@ -219,7 +234,8 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
         // bumps facing up-slot catch a little more of it.
         vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, Ng);
         vec3 col = albedo / 3.14159 * (direct + indirect);
-        if (uDebug > 0.5) col = vec3(fract(log2(dot(bakedIrradiance(), vec3(0.3, 0.6, 0.1)) + 1e-6) / 4.0), vGrid.y / 170.0, 0.0) * 0.2;
+        if (uDebug > 1.5) col = vec3(vis, max(dot(N, uSunDir), 0.0), max(dot(Ng, uSunDir), 0.0)) * 0.3;
+        else if (uDebug > 0.5) col = vec3(fract(log2(dot(bakedIrradiance(), vec3(0.3, 0.6, 0.1)) + 1e-6) / 4.0), vGrid.y / 170.0, 0.0) * 0.2;
         gl_FragColor = vec4(col, 1.0);
       }`,
   });
@@ -272,7 +288,7 @@ export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shar
         vec3 sAvg = textureLod(tSDiff, vec2(0.5), 12.0).rgb;
         vec3 detail = clamp(sd / max(sAvg, vec3(0.02)), 0.4, 1.8);
         float big = vnoise(vec3(p.xz * 0.15, 2.0));
-        vec3 sandCol = vec3(0.55, 0.38, 0.26) * (0.88 + 0.24 * big);
+        vec3 sandCol = vec3(0.5, 0.34, 0.24) * (0.88 + 0.24 * big);
         // Darker, coarser sand gathers in the ripple troughs.
         float warp = fbm3(vec3(p.xz * 0.6, 1.0)) * 1.6;
         float ph = p.z * 52.0 + warp * 9.0 + sin(p.x * 3.1 + p.z * 0.7) * 1.5 - uTime * uWind * 0.6;

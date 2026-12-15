@@ -26,6 +26,8 @@ uniform sampler2D uSunDepth;
 uniform mat4 uSunMatrix;
 uniform vec2 uSunTexel;
 uniform float uSunBias; // depth bias, in depth-buffer units
+uniform vec2 uSunWorldTexel; // metres per shadow-map texel
+uniform float uSunRange; // metres from near to far plane
 float sunDepthAt(vec2 uv) { return texture2D(uSunDepth, uv).r; }
 float sunVisibility(vec3 wp) {
   vec4 s = uSunMatrix * vec4(wp, 1.0);
@@ -41,17 +43,32 @@ float sunVisibilityOffset(vec3 wp, vec2 o) {
   if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
   return step(c.z - uSunBias, sunDepthAt(c.xy));
 }
+/**
+ * Contact-hardening sun shadow (PCSS). The sun is half a degree wide, so a
+ * crack 25 m overhead throws a penumbra over 20 cm wide while a groove right
+ * next to the surface stays crisp.
+ */
 float sunVisibilityPCF(vec3 wp) {
   vec4 s = uSunMatrix * vec4(wp, 1.0);
   vec3 c = s.xyz / s.w;
   if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
-  float sum = 0.0;
-  // 12-tap Poisson disc: a narrow penumbra, like the sun's 0.5 deg disc over a few metres.
   vec2 o[12];
   o[0]=vec2(-0.326,-0.406); o[1]=vec2(-0.840,-0.074); o[2]=vec2(-0.696,0.457); o[3]=vec2(-0.203,0.621);
   o[4]=vec2(0.962,-0.195); o[5]=vec2(0.473,-0.480); o[6]=vec2(0.519,0.767); o[7]=vec2(0.185,-0.893);
   o[8]=vec2(0.507,0.064); o[9]=vec2(0.896,0.412); o[10]=vec2(-0.322,-0.933); o[11]=vec2(-0.792,-0.598);
-  for (int i = 0; i < 12; i++) sum += step(c.z - uSunBias, sunDepthAt(c.xy + o[i] * uSunTexel * 1.2));
+  // Blocker search over 0.3 m.
+  vec2 search = 0.3 / uSunWorldTexel;
+  float blockers = 0.0, nb = 0.0;
+  for (int i = 0; i < 12; i++) {
+    float d = sunDepthAt(c.xy + o[i] * search * uSunTexel);
+    if (d < c.z - uSunBias) { blockers += d; nb += 1.0; }
+  }
+  if (nb < 0.5) return 1.0;
+  float gap = (c.z - blockers / nb) * uSunRange;
+  // Penumbra radius: occluder distance times half the sun's angular size.
+  vec2 radius = clamp(gap * 0.00465 / uSunWorldTexel, vec2(1.0), search);
+  float sum = 0.0;
+  for (int i = 0; i < 12; i++) sum += step(c.z - uSunBias, sunDepthAt(c.xy + o[i] * radius * uSunTexel));
   return sum / 12.0;
 }
 `;

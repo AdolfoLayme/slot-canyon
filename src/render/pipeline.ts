@@ -79,7 +79,8 @@ const VOLUME_FRAG = /* glsl */ `
       // Jitter the shadow lookup over about two texels: the sun's disc gives
       // real beams a soft edge, and the history buffer averages the taps.
       float k = fract(jitter * 7.13 + float(i) * 0.618);
-      float vis = sunVisibilityOffset(p, vec2(cos(k * 6.2831), sin(k * 6.2831)) * 1.6 * sqrt(fract(k * 13.7)));
+      vec2 pen = max(vec2(1.0), max(uRimY - p.y, 0.0) / max(uSunDir.y, 0.2) * 0.00465 / uSunWorldTexel);
+      float vis = sunVisibilityOffset(p, vec2(cos(k * 6.2831), sin(k * 6.2831)) * pen * sqrt(fract(k * 13.7)));
       // Sunlight is dimmed by the dust it already crossed on its way down.
       float sunT = exp(-uDensity * 0.35 * max(uRimY - p.y, 0.0) / max(uSunDir.y, 0.15));
       // Dust in the shade only catches the faint light that reaches its depth.
@@ -127,6 +128,8 @@ const TEMPORAL_FRAG = /* glsl */ `
 
 const COMPOSITE_FRAG = /* glsl */ `
   uniform sampler2D tScene;
+  uniform sampler2D tPhoto;
+  uniform float uPhoto;
   uniform sampler2D tVolume;
   uniform sampler2D tAdapted;
   uniform float uVolume;
@@ -135,6 +138,8 @@ const COMPOSITE_FRAG = /* glsl */ `
   varying vec2 vUv;
   void main() {
     vec4 scene = texture2D(tScene, vUv);
+    // In photo mode the live render holds only the dust; the rock is path traced.
+    scene.rgb += uPhoto * texture2D(tPhoto, vUv).rgb;
     vec4 vol = texture2D(tVolume, vUv);
     vec3 c = scene.rgb * mix(1.0, vol.a, uVolume) + vol.rgb * uVolume;
     // Average-log-luminance metering, like a camera's matrix meter.
@@ -147,20 +152,23 @@ const COMPOSITE_FRAG = /* glsl */ `
 
 const LUMA_FRAG = /* glsl */ `
   uniform sampler2D tScene;
+  uniform sampler2D tPhoto;
+  uniform float uPhoto;
   uniform sampler2D tVolume;
   uniform sampler2D tAdapted;
   varying vec2 vUv;
   void main() {
     vec4 vol = texture2D(tVolume, vUv);
-    vec3 c = texture2D(tScene, vUv).rgb * vol.a + vol.rgb;
+    vec3 c = (texture2D(tScene, vUv).rgb + uPhoto * texture2D(tPhoto, vUv).rgb) * vol.a + vol.rgb;
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     // Meter for the rock, as a photographer would: the blown-out crack and
     // beams count as at most 1.5 stops over the current exposure.
     float prev = texture2D(tAdapted, vec2(0.5)).r;
     l = min(l, exp(prev + 1.0));
-    // The meter favours the middle of the frame.
+    // The meter favours the middle of the frame and the lit rock: like a
+    // photographer exposing for the glow, the deep shadows are left to fall dark.
     vec2 d = vUv - 0.5;
-    float w = 1.0 - 0.6 * dot(d, d) * 4.0;
+    float w = (1.0 - 0.6 * dot(d, d) * 4.0) * pow(clamp(l / exp(prev), 0.05, 2.7), 0.35);
     gl_FragColor = vec4(log(max(l, 1e-5)) * w, w, 0.0, 1.0);
   }
 `;
@@ -331,8 +339,10 @@ export class CanyonPipeline {
   vignette = 0.55;
   grain = 0.018;
   toneMapping: 'agx' | 'aces' = 'agx';
+  /** Path-traced image that replaces the rasterised rock (photo mode). */
+  photo: THREE.Texture | null = null;
   /** AgX look: Blender's "Punchy" (power 1.35, saturation 1.4) by default. */
-  look = new THREE.Vector2(1.3, 1.25);
+  look = new THREE.Vector2(1.5, 1.3);
 
   constructor(renderer: THREE.WebGLRenderer, private readonly shared: SharedUniforms, opts: PipelineOptions) {
     this.renderer = renderer;
@@ -365,16 +375,16 @@ export class CanyonPipeline {
       uMaxDist: { value: 60 },
       uBlend: { value: 1 },
     }));
-    this.luma = new FullScreenQuad(mat(LUMA_FRAG, { tScene: { value: null }, tVolume: { value: null }, tAdapted: { value: null } }));
+    this.luma = new FullScreenQuad(mat(LUMA_FRAG, { tScene: { value: null }, tPhoto: { value: null }, uPhoto: { value: 0 }, tVolume: { value: null }, tAdapted: { value: null } }));
     this.adaptQuad = new FullScreenQuad(mat(ADAPT_FRAG, { tLuma: { value: null }, tPrev: { value: null }, uLevel: { value: 7 }, uRate: { value: 1 } }));
-    this.composite = new FullScreenQuad(mat(COMPOSITE_FRAG, { tScene: { value: null }, tVolume: { value: null }, tAdapted: { value: null }, uVolume: { value: 1 }, uKey: { value: 0.18 }, uManual: { value: 0 } }));
+    this.composite = new FullScreenQuad(mat(COMPOSITE_FRAG, { tScene: { value: null }, tPhoto: { value: null }, uPhoto: { value: 0 }, tVolume: { value: null }, tAdapted: { value: null }, uVolume: { value: 1 }, uKey: { value: 0.18 }, uManual: { value: 0 } }));
     this.dof = new FullScreenQuad(mat(DOF_FRAG, { tColor: { value: null }, tDepth: { value: null }, uTexel: { value: new THREE.Vector2() }, uFocus: { value: 6 }, uAperture: { value: 0 }, uNear: { value: 0.05 }, uFar: { value: 900 } }));
     this.final = new FullScreenQuad(mat(FINAL_FRAG, {
       tColor: { value: null }, toneMappingExposure: { value: 1 }, uTone: { value: 1 }, uVignette: { value: 0.55 },
       uGrain: { value: 0.018 }, uTime: { value: 0 }, uLook: { value: new THREE.Vector2(1.35, 1.4) }, uAspect: { value: new THREE.Vector2(1, 1) }, uHalfFov: { value: 0.6 },
     }));
     this.lumaTarget = new THREE.WebGLRenderTarget(128, 128, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.05, 0.4, 3.0);
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.025, 0.35, 3.0);
     this.createTargets();
     this.setShadowSize(opts.shadow);
   }
@@ -456,6 +466,9 @@ export class CanyonPipeline {
     cam.near = Math.max(0.1, -maxZ - 40); cam.far = -minZ + 5;
     cam.updateProjectionMatrix();
     this.shared.uSunBias.value = 0.025 / (cam.far - cam.near);
+    this.shared.uSunRange.value = cam.far - cam.near;
+    const img = (this.shared.uSunDepth.value as THREE.DepthTexture).image as { width: number; height: number };
+    this.shared.uSunWorldTexel.value.set((cam.right - cam.left) / img.width, (cam.top - cam.bottom) / img.height);
     const bias = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
     this.shared.uSunMatrix.value.copy(bias).multiply(cam.projectionMatrix).multiply(cam.matrixWorldInverse);
     const r = this.renderer;
@@ -514,6 +527,8 @@ export class CanyonPipeline {
     const lu = set(this.luma);
     lu.tScene.value = this.sceneTarget.texture;
     lu.tVolume.value = dst.texture;
+    lu.tPhoto.value = this.photo;
+    lu.uPhoto.value = this.photo ? 1 : 0;
     lu.tAdapted.value = this.adapt[this.adaptIndex].texture;
     r.setRenderTarget(this.lumaTarget);
     this.luma.render(r);
@@ -530,9 +545,11 @@ export class CanyonPipeline {
     const c = set(this.composite);
     c.tScene.value = this.sceneTarget.texture;
     c.tVolume.value = dst.texture;
+    c.tPhoto.value = this.photo;
+    c.uPhoto.value = this.photo ? 1 : 0;
     c.tAdapted.value = this.adapt[this.adaptIndex].texture;
     c.uVolume.value = this.volumeAmount;
-    c.uKey.value = 0.14 * Math.pow(2, this.exposureComp);
+    c.uKey.value = 0.12 * Math.pow(2, this.exposureComp);
     c.uManual.value = this.manualExposure;
     r.setRenderTarget(this.compositeTarget);
     this.composite.render(r);
