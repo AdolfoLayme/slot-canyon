@@ -156,7 +156,7 @@ async function boot() {
     const v = Number(windInput.value) / 100;
     if (spots) placeStreams();
     shared.uWind.value = v;
-    pipeline.volumeUniforms.uDensity.value = (0.0004 + v * 0.0016) * beamDust;
+    pipeline.volumeUniforms.uDensity.value = (0.00025 + v * 0.0011) * beamDust;
     dust.material.uniforms.uBright.value = 0.7 + v * 0.6;
     audio.setWind(v);
     $('wind-out').textContent = v < 0.08 ? 'Still' : v < 0.4 ? 'Breeze' : v < 0.75 ? 'Gusty' : 'Strong';
