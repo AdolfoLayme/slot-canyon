@@ -18,6 +18,7 @@ A walkable, real-time 3D slot canyon in the browser: 30 m walls of wind-carved N
 - **Sand**: thin streams pour from the rim right above each beam and from ledges, fall at their terminal speed, fan out, drift with the wind and raise a small puff where they land. Gusts lift loose sand off the floor. The wind slider sets the drift and how many streams fall.
 - **Camera**: eye height, a wide lens (72° vertical, 90° on a phone held upright), auto-focus with depth of field, natural cos⁴ vignetting, average-log-luminance metering that exposes for the rock and lets the crack blow out, AgX tone mapping with a punchy film look (ACES optional), subtle bloom and film grain.
 - **Photo mode** (`src/render/photo.ts`): path traces the rock from where you stand with three-gpu-pathtracer (sun, sky, 12 bounces, lens blur) and lays the live beams, dust and sand over it. Any movement returns to the live view.
+- **The lake at the end** (`src/canyon/lake.ts`, `src/scene/lake.ts`). The slot widens at its mouth into a flooded side channel and then a large, clear desert lake with two-tier cliffs, side canyons and buttes, like a drowned canyon on Lake Powell. A worker computes soft horizon shadows and sky visibility for the basin, and the rock near the shore gets a pale bathtub ring above the waterline. The water refracts what lies beneath it, reflects the cliffs through a mirrored camera, absorbs red light first (Beer-Lambert), shows a sharp sun glint and Fresnel edges, and casts moving caustics on the lake bed. Photo mode traces the canyon only, not the lake.
 - **Interaction**: walk the path (drag to look, scroll / W S / arrow keys, path slider, jump to the previous or next sunbeam) or orbit a point on it; every move is eased. Time-of-day slider, wind/dust slider, Low / Med / High quality with a live FPS readout, optional auto tour.
 - **Sound** made with Web Audio (gusting band-passed noise, a low rumble, a faint whistle, a short slot-canyon echo). Nothing is created until you press **Sound**.
 - **Robustness**: WebGL 2 check with a readable fallback, `prefers-reduced-motion` turns off the auto tour and slows the dust, phones start on Low with a collapsible panel and no page overflow at 390 px, and resizing or moving between screens updates the pixel ratio.
@@ -27,7 +28,7 @@ A walkable, real-time 3D slot canyon in the browser: 30 m walls of wind-carved N
 ```bash
 pnpm install
 pnpm dev        # http://127.0.0.1:5173
-pnpm test       # Vitest: generator, dense mesh, bake format, sand physics, blue noise, sun, quality
+pnpm test       # Vitest: generator, lake, dense mesh, bake format, sand physics, blue noise, sun, quality
 pnpm build      # type-check + one self-contained dist/index.html
 pnpm bake       # recompute the bounce light (about a minute and a half)
 ```
