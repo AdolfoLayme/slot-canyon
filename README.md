@@ -1,24 +1,25 @@
 # Slot Canyon
 
-A walkable, real-time 3D slot canyon in the browser: curved, wind-carved Navajo-style sandstone, sunbeams falling through a thin crack in the rim, dust that glows only where the light hits it, and a sandy floor with drifting ripples.
+A walkable, real-time 3D slot canyon in the browser: 30 m walls of wind-carved Navajo-style sandstone only a metre or three apart, a narrow crack of sky, light that reaches the floor almost entirely by bouncing between the walls, and near noon a single beam full of dust and falling sand.
 
 **Live:** https://adolfolayme.github.io/slot-canyon/
 
-![Noon in the canyon](docs/captures/noon-1440.jpg)
+![Noon in the canyon](docs/screenshot.jpg)
 
 ## What's in it
 
-- **Procedural, seeded canyon** (`src/canyon/generator.ts`). Two wall sheets follow a meandering centre line; their spacing comes from a height profile (sandy V at the floor, a scoured belly, a pinched crack at the rim), and a height-dependent lean twists the slot so the walls overhang. Erosion flutes are carved along a cross-bedded strata coordinate, so grooves and colour bands line up across both walls. Same seed, same canyon, in every browser (integer hashing only). Try `?seed=7`.
-- **Scanned CC0 PBR materials** blended per strata band in a custom shader: two sandstone sets for the walls and one sand set for the floor (albedo, normal, AO/roughness).
-- **Light** from a real sun model (latitude 36.9° N near Page, Arizona, early summer) with air-mass reddening. The sun renders its own depth map of the canyon, which drives:
-  - surface shadows (12-tap PCF),
-  - a raymarched volumetric pass (half or third resolution, jittered and blurred) with forward-scattering dust,
-  - GPU dust particles that brighten only inside beams,
-  - falling sand grains placed in each beam column: fine, mostly faint motes with a few glints, a short motion streak, small eddies and soft out-of-focus grains near the camera.
-- **Bounce light** modelled per vertex: a sky view factor computed from each cross-section, warm first-bounce light near the rim that deepens to red with depth, weighted by how much a surface faces the crack. Warm point lights sit where beams land on the sand.
-- **Custom shaders**: strata colour and lamination blending on the walls, wind ripples about 12 cm apart and streaming sand on the floor, volumetric shafts with drifting dust billows and thin curtains of falling sand, an HDR sky, ACES (default) or AgX tone mapping and a gentle, clamped bloom.
-- **Interaction**: walk the path (drag to look, scroll / W S / arrow keys, path slider, jump to the previous or next sunbeam) or orbit a point on it; every move is eased. Time-of-day slider from 6:36 to 18:36, wind/dust slider, Low / Med / High quality with a live FPS readout, optional auto tour.
-- **Sound** generated with Web Audio (gusting band-passed noise, a low rumble, a faint whistle, a short slot-canyon echo). Nothing is created until you press **Sound**.
+- **Procedural, seeded canyon** (`src/canyon/generator.ts`). Two wall sheets follow a meandering centre line. Their spacing comes from a height profile (a sandy V at the floor, a scoured belly, a crack under a metre wide at the rim), and wave-like lobes that overlap, twist and overhang. Erosion flutes are cut along a cross-bedded strata coordinate, so grooves and colour bands line up across both walls. Same seed, same canyon, in every browser (integer hashing only). Try `?seed=7`.
+- **Dense mesh near the camera** (`src/canyon/dense.ts`, `src/scene/terrain.ts`). The canyon is cut into 8 m chunks; the ones around you are rebuilt in a Web Worker as Catmull-Rom patches up to 25 times denser than the base grid (over 2 million triangles near the camera on High), with skirts so seams never open. The GPU then displaces them with a scanned height map and fine flutes.
+- **Scanned CC0 textures**, mapped triplanar in world space at two scales so nothing repeats or stretches: albedo detail, whiteout-blended normals and AO from two rock scans on the walls, and sand on the floor. Wall colour comes from bedding bands that follow the strata, with wavy laminae, hairline layers and iron staining.
+- **Baked bounce light** (`scripts/bake.ts`, `pnpm bake`). A CPU path tracer (three-mesh-bvh) shoots 256 cosine-weighted rays from 37,000 points on the walls and floor and solves 24 bounces of diffuse light from the sun and a clear desert sky at 11 times of day. It stores the indirect light and the direction it mostly arrives from, so normal-mapped relief catches it. Because sandstone reflects red best and blue about as well as green, light that has bounced many times turns deep red, magenta and violet, the way it does in photos.
+- **Live sun** from a real sun model (latitude 36.9° N near Page, Arizona, early summer) with air-mass reddening. A directional shadow map of the whole canyon gives crisp shadows, so a beam has exactly the shape of the crack it falls through.
+- **Volumetric light**: ray-marched fog that reads the same shadow map, animated 3D noise density, Henyey-Greenstein scattering (g = 0.7) so beams glow when you look towards the sun, light that dims as it travels down through the dust, blue-noise jitter and temporal accumulation (reprojected, neighbourhood-clamped) so there is no banding.
+- **Dust**: 50,000 to 200,000 GPU-animated motes drifting in slow eddies, each lit against the shadow map, so they shine only inside a beam. They fade near the rock, stay tiny in the distance, and grow into soft out-of-focus discs close to the lens.
+- **Sand**: thin streams pour from the rim right above each beam and from ledges, fall at their terminal speed, fan out, drift with the wind and raise a small puff where they land. Gusts lift loose sand off the floor. The wind slider sets the drift and how many streams fall.
+- **Camera**: eye height, a wide lens (72° vertical, 90° on a phone held upright), auto-focus with depth of field, natural cos⁴ vignetting, average-log-luminance metering that exposes for the rock and lets the crack blow out, AgX tone mapping with a punchy film look (ACES optional), subtle bloom and film grain.
+- **Photo mode** (`src/render/photo.ts`): path traces the rock from where you stand with three-gpu-pathtracer (sun, sky, 12 bounces, lens blur) and lays the live beams, dust and sand over it. Any movement returns to the live view.
+- **Interaction**: walk the path (drag to look, scroll / W S / arrow keys, path slider, jump to the previous or next sunbeam) or orbit a point on it; every move is eased. Time-of-day slider, wind/dust slider, Low / Med / High quality with a live FPS readout, optional auto tour.
+- **Sound** made with Web Audio (gusting band-passed noise, a low rumble, a faint whistle, a short slot-canyon echo). Nothing is created until you press **Sound**.
 - **Robustness**: WebGL 2 check with a readable fallback, `prefers-reduced-motion` turns off the auto tour and slows the dust, phones start on Low with a collapsible panel and no page overflow at 390 px, and resizing or moving between screens updates the pixel ratio.
 
 ## Run it
@@ -26,8 +27,9 @@ A walkable, real-time 3D slot canyon in the browser: curved, wind-carved Navajo-
 ```bash
 pnpm install
 pnpm dev        # http://127.0.0.1:5173
-pnpm test       # Vitest: generator, sun, quality presets, easing, audio
+pnpm test       # Vitest: generator, dense mesh, bake format, sand physics, blue noise, sun, quality
 pnpm build      # type-check + one self-contained dist/index.html
+pnpm bake       # recompute the bounce light (about a minute and a half)
 ```
 
 Browser checks (need a Chromium; `CHROME_PATH` picks one):
@@ -38,20 +40,16 @@ node scripts/check.mjs             # fallback, reduced motion, audio gating, res
 node scripts/capture.mjs           # morning / noon / dusk at 1440 and 390 px into ./captures
 ```
 
-URL options: `?seed=N`, `?quality=low|medium|high`, `?z=31` (start position), `?tour=0`.
+URL options: `?seed=N`, `?quality=low|medium|high`, `?z=31` (start position), `?tour=0`. The baked light matches the default seed; other seeds fall back to a flat bounce estimate.
 
 ## Texture credits
 
-All textures are from [Poly Haven](https://polyhaven.com) and released under **CC0**. They were downloaded at 1K and re-encoded as JPEG; nothing else was copied from any site.
+All textures are from [Poly Haven](https://polyhaven.com) and released under **CC0**. They were downloaded at 2K and re-encoded as JPEG (some maps at 1K); nothing else was copied from any site.
 
 | Used as | Asset | Authors |
 | --- | --- | --- |
-| Wall sandstone A (`wallA_*`) | [Sandstone Cracks](https://polyhaven.com/a/sandstone_cracks) | Rob Tuytel |
-| Wall sandstone B (`wallB_*`) | [Cliff Side](https://polyhaven.com/a/cliff_side) | Dario Barresi and James Ray Cock (photography), Jenelle van Heerden (processing) |
-| Sand floor (`sand_*`) | [Sand 03](https://polyhaven.com/a/sand_03) | Charlotte Baglioni |
+| Wall rock A (`wallA_*`, with displacement) | [Worn Rock Natural 01](https://polyhaven.com/a/worn_rock_natural_01) | Rob Tuytel (processing), Dimitrios Savva (photography) |
+| Wall rock B (`wallB_*`) | [Sandstone Cracks](https://polyhaven.com/a/sandstone_cracks) | Rob Tuytel |
+| Sand floor (`sand_*`, with displacement) | [Sand 03](https://polyhaven.com/a/sand_03) | Charlotte Baglioni |
 
-Everything else (geometry, shaders, sky, sound) is generated in code.
-
-## Notes
-
-See [docs/REVIEW.md](docs/REVIEW.md) for the comparison with real slot canyon photos and the gaps that remain.
+Everything else (geometry, light bake, shaders, sky, particles, sound) is generated in code.
