@@ -56,8 +56,7 @@ const VOLUME_FRAG = /* glsl */ `
     d += 1.1 * smoothstep(0.58, 0.95, vnoise(c) * 0.6 + vnoise(c * 2.1 + 3.7) * 0.4) * (0.3 + uWind);
     // Dust is kicked up from the floor and thins towards the rim.
     d *= 0.6 + 0.8 * exp(-max(p.y, 0.0) / 6.0);
-    // Dust hangs in the slot only; out over the lake the air is clear.
-    return d * uDensity * (1.0 - smoothstep(uRimY - 6.0, uRimY + 1.0, p.y)) * (1.0 - smoothstep(uLength - 5.0, uLength + 1.0, p.z));
+    return d * uDensity * (1.0 - smoothstep(uRimY - 6.0, uRimY + 1.0, p.y));
   }
   void main() {
     vec3 world = worldAt(vUv);
@@ -343,7 +342,7 @@ export class CanyonPipeline {
   private refractTarget!: THREE.WebGLRenderTarget;
   private reflectTarget!: THREE.WebGLRenderTarget;
   private readonly mirror = new THREE.PerspectiveCamera();
-  /** Water drawn over the opaque scene, when there is a lake in view. */
+  /** Water drawn over the opaque scene, when the stream is in view. */
   water: WaterLayer | null = null;
   waterActive = false;
   /** Objects left out of the mirrored view (particles that only live in the slot). */
@@ -359,7 +358,7 @@ export class CanyonPipeline {
   private resetExposure = 6;
   private adaptIndex = 0;
   /** Exposure compensation in stops. */
-  exposureComp = 0;
+  exposureComp = 0.7;
   /** Fixed exposure multiplier; 0 means automatic metering. */
   manualExposure = 0;
   volumeAmount = 1;
@@ -369,7 +368,7 @@ export class CanyonPipeline {
   /** Focus distance in metres. */
   focus = 6;
   /** f-number of the virtual lens. */
-  fNumber = 5.6;
+  fNumber = 11;
   vignette = 0.55;
   grain = 0.018;
   toneMapping: 'agx' | 'aces' = 'agx';

@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import type { Canyon, FloorGeometry, WallGeometry } from '../canyon/generator';
 import type { DensePatch } from '../canyon/dense';
 import { BAKE_RES, FLOOR_RES } from '../light/bakeFormat';
-import { buildPatch, type BuildMessage, type BuiltMessage } from './denseWorker';
+import { buildPatch, exactWall, type BuildMessage, type BuiltMessage } from './denseWorker';
+import type { ExactWall } from '../canyon/dense';
 import DenseWorker from './denseWorker?worker&inline';
 
 export const SUN_LAYER = 1;
@@ -62,8 +63,10 @@ export class Terrain {
   private readonly waiting = new Map<number, { chunk: Chunk; key: string }>();
   private detail: TerrainDetail = { wall: [1, 1], floor: [1, 1], radius: 0 };
   private camZ = 0;
+  private readonly exact: ExactWall;
 
   constructor(canyon: Canyon, wallMaterials: [THREE.Material, THREE.Material], floorMaterial: THREE.Material) {
+    this.exact = exactWall(canyon);
     this.walls = canyon.buildWalls(BAKE_RES);
     this.floor = canyon.buildFloor(FLOOR_RES.alongPerMetre, FLOOR_RES.across);
     this.floorCols = Math.round(canyon.length * FLOOR_RES.alongPerMetre) + 1;
@@ -98,7 +101,7 @@ export class Terrain {
       this.worker = new DenseWorker();
       this.worker.onmessage = (e: MessageEvent<BuiltMessage>) => this.receive(e.data);
       this.worker.onerror = () => { this.worker = null; };
-      this.worker.postMessage({ type: 'init', walls: this.walls, floor: this.floor, floorCols: this.floorCols, floorRows: this.floorRows });
+      this.worker.postMessage({ type: 'init', walls: this.walls, floor: this.floor, floorCols: this.floorCols, floorRows: this.floorRows, canyon: { seed: canyon.seed, length: canyon.length, height: canyon.height } });
     } catch {
       this.worker = null;
     }
@@ -155,7 +158,7 @@ export class Terrain {
       this.worker.postMessage(msg);
     } else {
       this.waiting.set(msg.id, { chunk: c, key });
-      this.receive({ id: msg.id, patch: buildPatch(msg, this.walls, this.floor, this.floorCols, this.floorRows) });
+      this.receive({ id: msg.id, patch: buildPatch(msg, this.walls, this.floor, this.floorCols, this.floorRows, this.exact) });
     }
   }
 

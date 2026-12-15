@@ -25,6 +25,10 @@ export interface WallGeometry {
   /** Erosion groove trough amount, 0..1 (1 = deepest part of a flute). */
   groove: Float32Array;
   index: Uint32Array;
+  /** Rows that lie on the wall proper (the rest are the lip and rim rock). */
+  wallRows: number;
+  /** Height of the first row; rows are evenly spaced up to the rim. */
+  bottom: number;
 }
 
 export interface FloorGeometry {
@@ -41,7 +45,7 @@ export interface Resolution {
   upPerMetre: number;
 }
 
-export const DEFAULT_OPTIONS: Required<CanyonOptions> = { seed: 20261214, length: 100, height: 30 };
+export const DEFAULT_OPTIONS: Required<CanyonOptions> = { seed: 20261214, length: 130, height: 30 };
 
 // Half-width profile against normalised height t: a sandy V at the floor, a
 // broad belly where flash floods scoured, and a thin crack at the rim.
@@ -68,8 +72,10 @@ export class Canyon {
   /** Walkable range of the camera path along z. */
   readonly walkStart: number;
   readonly walkEnd: number;
-  /** Where the slot starts to open out towards the lake at its far end. */
-  readonly mouthStart: number;
+  /** Where the dry slot gives way to the narrows with a stream on its floor. */
+  readonly wetStart: number;
+  /** Surface of the stream in the narrows (one level, so it can mirror). */
+  readonly waterY: number;
   private readonly s: number[];
   private readonly phase: number[];
   private readonly amp: number[];
@@ -83,24 +89,71 @@ export class Canyon {
     this.length = o.length;
     this.height = o.height;
     this.walkStart = 8;
-    this.walkEnd = this.length - 8;
-    this.mouthStart = this.length - 16;
+    this.walkEnd = this.length - 9;
+    this.wetStart = this.length - 44;
     const rand = mulberry32(this.seed);
     this.s = Array.from({ length: 12 }, () => Math.floor(rand() * 1e6));
     this.phase = Array.from({ length: 8 }, () => rand() * Math.PI * 2);
     this.amp = [2.6 + rand() * 1.4, 0.9 + rand() * 0.8, 34 + rand() * 18, 13 + rand() * 7];
-    this.windows = [0.22, 0.5, 0.74].map(f => this.length * f + (rand() - 0.5) * 6);
+    this.windows = [0.17, 0.38, 0.57, 0.8].map(f => this.length * f + (rand() - 0.5) * 6);
+    // Below the lowest point of the dry floor leading in, so the stream starts cleanly.
+    let low = Infinity;
+    for (let z = this.wetStart - 20; z <= this.wetStart + 10; z += 0.5) low = Math.min(low, this.dryFloorY(z));
+    this.waterY = low - 0.24;
   }
 
   /** Meandering centre line of the floor. */
   centerX(z: number): number {
     const [a1, a2, w1, w2] = this.amp;
-    return a1 * Math.sin((z / w1) * Math.PI * 2 + this.phase[0]) + a2 * Math.sin((z / w2) * Math.PI * 2 + this.phase[1]);
+    const meander = a1 * Math.sin((z / w1) * Math.PI * 2 + this.phase[0]) + a2 * Math.sin((z / w2) * Math.PI * 2 + this.phase[1]);
+    // The slot turns hard at its far end, so the narrows bend out of sight.
+    const turn = smoothstep(this.length - 16, this.length, z);
+    return meander + 5.5 * turn * turn;
   }
 
-  /** Sand floor height under the centre line. */
-  floorY(z: number): number {
+  private dryFloorY(z: number): number {
     return 0.45 * fbm2(z * 0.028, 0.37, this.s[0], 3) + 0.006 * z;
+  }
+
+  /** 0 in the dry slot, 1 in the narrows where a stream runs over the floor. */
+  wet(z: number): number {
+    return smoothstep(this.wetStart, this.wetStart + 10, z);
+  }
+
+  /** Sand floor height under the centre line (the bank, in the narrows). */
+  floorY(z: number): number {
+    return lerp(this.dryFloorY(z), this.waterY + 0.14, this.wet(z));
+  }
+
+  /**
+   * Floor height across the slot, u = 0 at the west wall and 1 at the east
+   * wall. In the narrows a meandering channel holds the stream and a bank of
+   * sand and cobbles runs along the inside of each bend.
+   */
+  floorAt(z: number, u: number): number {
+    const edge = Math.abs(u - 0.5) * 2;
+    const bank = 0.42 * Math.pow(edge, 3.2) + 0.05 * fbm2(z * 0.7, u * 4, this.s[10], 2);
+    const dry = this.floorY(z) + bank - 0.12;
+    const w = this.wet(z);
+    if (w <= 0) return dry;
+    const uc = this.channelU(z);
+    const half = 0.4 + 0.08 * fbm2(z * 0.09, 1.7, this.s[10] + 3, 2);
+    const k = clamp(Math.abs(u - uc) / half, 0, 1);
+    const depth = (0.32 + 0.22 * (0.5 + 0.5 * fbm2(z * 0.06, 4.1, this.s[10] + 5, 2))) * (1 - k * k) * (1 - k * k);
+    const sandBank = this.waterY + 0.04 + 0.16 * smoothstep(0.85, 1.6, Math.abs(u - uc) / half) + 0.04 * fbm2(z * 0.5, u * 6, this.s[10] + 9, 2);
+    const wetFloor = Math.min(sandBank, this.waterY + 0.03 - depth + 0.08 * (1 - k)) + 0.22 * Math.pow(edge, 3);
+    return lerp(dry, wetFloor, w);
+  }
+
+  /** x extent of the floor mesh (u = 0 and u = 1) at z. */
+  floorBounds(z: number): { left: number; right: number } {
+    const b = this.bounds(z, this.floorY(z) + 0.15);
+    return { left: b.left - 0.25, right: b.right + 0.25 };
+  }
+
+  /** Centre of the stream channel across the floor (0..1). */
+  channelU(z: number): number {
+    return 0.5 + 0.17 * Math.sin(z * 0.11 + this.phase[6]) + 0.05 * fbm2(z * 0.05, 8.3, this.s[11], 2);
   }
 
   /** Places where the slot runs nearly plumb under a wider crack: beam windows. */
@@ -112,11 +165,6 @@ export class Canyon {
     return w;
   }
 
-  /** 0 inside the slot, rising to 1 where the canyon opens onto the lake. */
-  mouth(z: number): number {
-    return smoothstep(this.mouthStart, this.length, z);
-  }
-
   /** Lateral lean of the slot with height: this twist is what makes overhangs. */
   shift(z: number, y: number): number {
     const t = clamp(y / this.height, -0.05, 1);
@@ -126,13 +174,12 @@ export class Canyon {
     // bulges over the other in turn. This is what reads as overlapping waves.
     const env = smoothstep(0.03, 0.2, t) * (1 - smoothstep(0.9, 1, t));
     const warp = fbm2(z * 0.045, y * 0.06, this.s[2], 2) * 2.6;
-    const lobes = 0.75 * env * Math.sin(y * 0.78 + z * 0.16 + this.phase[3] + warp)
-      + 0.3 * env * Math.sin(y * 1.9 - z * 0.23 + warp * 1.7);
+    const lobes = 1.05 * env * Math.sin(y * 0.78 + z * 0.16 + this.phase[3] + warp)
+      + 0.4 * env * Math.sin(y * 1.9 - z * 0.23 + warp * 1.7);
     const win = this.beamWindow(z, y);
     // Inside a window the slot stays plumb above the floor spot the beam lands on.
     const plumb = this.centerX(z - Math.tan((14 * Math.PI) / 180) * Math.max(y, 0)) - this.centerX(z);
-    // Towards the lake the walls straighten and stand back.
-    return ((drift + helix + lobes) * (1 - 0.88 * win) + plumb * win) * (1 - 0.75 * this.mouth(z));
+    return (drift + helix + lobes) * (1 - 0.88 * win) + plumb * win;
   }
 
   /** Half-width of the slot before small-scale erosion grooves. */
@@ -146,11 +193,40 @@ export class Canyon {
     const crack = 0.6 + 1.0 * (0.5 + 0.5 * noise2(z * 0.11, 2.3, this.s[5]));
     w = lerp(w, w * crack, smoothstep(0.78, 0.97, t));
     w += 0.35 * this.beamWindow(z, y) * smoothstep(0.6, 0.95, t);
-    const minimum = t < 0.08 ? 0.5 : lerp(0.5, 0.17, smoothstep(0.08, 0.95, t));
-    // The mouth: the walls fan out into a V that frames the water.
-    const m = this.mouth(z);
-    w += m * m * (2.6 + 9 * smoothstep(0, 1, t));
-    return Math.max(w, minimum);
+    // The narrows: a wider floor for the stream and a crack that lets in more sky.
+    const wz = this.wet(z);
+    w += wz * (1.5 * (1 - smoothstep(0.05, 0.45, t)) + 0.35 * smoothstep(0.75, 0.97, t));
+    // The far end pinches shut behind the last bend.
+    w *= 1 - 0.55 * smoothstep(this.length - 5, this.length, z);
+    return Math.max(w, this.minWidth(t));
+  }
+
+  private minWidth(t: number): number {
+    return t < 0.08 ? 0.5 : lerp(0.5, 0.17, smoothstep(0.08, 0.95, t));
+  }
+
+  /**
+   * Flood-scooped relief: concave scallops that meet in sharp, curving ridges,
+   * the knife edges that give Antelope-type slots their look. Returns how far
+   * (metres) the rock stands out into the slot.
+   */
+  scallop(side: Side, z: number, y: number): number {
+    const t = clamp(y / this.height, 0, 1);
+    const env = smoothstep(0.012, 0.08, t) * (1 - smoothstep(0.86, 0.97, t));
+    if (env <= 0) return 0;
+    // Some stretches are deeply sculpted, others sweep smoother between ridges.
+    const zone = smoothstep(-0.35, 0.35, fbm2(z * 0.03, 5.3 + side * 0.4, this.s[11], 2));
+    // The ridges swirl: they climb and dip along the canyon and curl around the lobes.
+    const sweep = 3.2 * fbm2(z * 0.04, y * 0.025, this.s[2] + 11, 2) + 1.6 * Math.sin(z * 0.15 + this.phase[5])
+      + 0.7 * Math.sin(z * 0.37 + y * 0.18 + side) + 0.9 * this.shift(z, y);
+    const period = 3.4 + 1.2 * fbm2(z * 0.02, 2.2, this.s[9], 2);
+    const p1 = lipProfile((y + sweep + side * 0.4) / period);
+    const u2 = (y + 0.9 * fbm2(z * 0.12, y * 0.1, this.s[9] + 4, 2) + 0.6 * Math.sin(z * 0.33 + this.phase[7]) - side * 0.3) / 0.95;
+    const p2 = lipProfile(u2);
+    const a1 = 0.35 + 0.95 * zone, a2 = 0.05 + 0.12 * zone;
+    const out = env * (a1 * (p1 - 0.42) + a2 * (p2 - 0.42));
+    // Lips jut less at head height, so there is always room to walk.
+    return out > 0 ? out * (0.55 + 0.45 * smoothstep(this.floorY(z) + 1.2, this.floorY(z) + 2.8, y)) : out;
   }
 
   /** Bedding coordinate: height warped by cross-bedding and soft folds. */
@@ -178,7 +254,9 @@ export class Canyon {
 
   /** x position of a wall surface at (z, y), grooves included. */
   wallX(side: Side, z: number, y: number): number {
-    return this.centerX(z) + this.shift(z, y) + side * (this.halfWidth(z, y) + this.groove(side, z, y).depth);
+    const t = clamp(y / this.height, -0.05, 1);
+    const hw = Math.max(this.halfWidth(z, y) - this.scallop(side, z, y), this.minWidth(t));
+    return this.centerX(z) + this.shift(z, y) + side * (hw + this.groove(side, z, y).depth);
   }
 
   bounds(z: number, y: number): { left: number; right: number } {
@@ -198,20 +276,31 @@ export class Canyon {
   path(step = 1, eye = 1.6): number[][] {
     const raw: number[][] = [];
     for (let z = this.walkStart; z <= this.walkEnd + 1e-6; z += step) {
-      const y = this.floorY(z) + eye;
+      const w = this.wet(z);
+      let y = this.floorY(z) + eye;
       const b = this.bounds(z, y);
-      raw.push([(b.left + b.right) / 2, y, z]);
+      let x = (b.left + b.right) / 2;
+      if (w > 0) {
+        // In the narrows, keep to the bank beside the stream (wading where it swaps sides).
+        const uc = this.channelU(z);
+        const u = clamp(uc < 0.5 ? uc + 0.4 : uc - 0.4, 0.22, 0.78);
+        const fb = this.floorBounds(z);
+        x = lerp(x, lerp(fb.left, fb.right, u), w);
+        y = lerp(y, Math.max(this.floorAt(z, u), this.waterY) + eye, w);
+      }
+      raw.push([x, y, z]);
     }
     // Light smoothing so the walk does not jitter with every groove.
     return raw.map((p, i) => {
-      let sx = 0, n = 0;
+      let sx = 0, sy = 0, n = 0;
       for (let k = -3; k <= 3; k++) {
         const q = raw[clamp(i + k, 0, raw.length - 1)];
-        sx += q[0];
+        sx += q[0]; sy += q[1];
         n++;
       }
-      const b = this.bounds(p[2], p[1]);
-      return [clamp(sx / n, b.left + 0.35, b.right - 0.35), p[1], p[2]];
+      const y = lerp(p[1], sy / n, this.wet(p[2]));
+      const b = this.bounds(p[2], y);
+      return [clamp(sx / n, b.left + 0.35, b.right - 0.35), y, p[2]];
     });
   }
 
@@ -291,8 +380,9 @@ export class Canyon {
         const y = ys[j];
         const sh = this.shift(z, y), hw = this.halfWidth(z, y), str = this.strata(z, y);
         const gl = this.groove(-1, z, y, str), gr = this.groove(1, z, y, str);
-        colL[j] = cx + sh - (hw + gl.depth);
-        colR[j] = cx + sh + (hw + gr.depth);
+        const mw = this.minWidth(clamp(y / this.height, -0.05, 1));
+        colL[j] = cx + sh - (Math.max(hw - this.scallop(-1, z, y), mw) + gl.depth);
+        colR[j] = cx + sh + (Math.max(hw - this.scallop(1, z, y), mw) + gr.depth);
         strCol[j] = str; troughL[j] = gl.trough; troughR[j] = gr.trough;
       }
       for (const d of data) {
@@ -343,7 +433,7 @@ export class Canyon {
           else { index[n++] = a; index[n++] = c; index[n++] = b; index[n++] = c; index[n++] = e; index[n++] = b; }
         }
       }
-      out.push({ ...d, columns: cols, rows, index });
+      out.push({ ...d, columns: cols, rows, index, wallRows, bottom });
     }
     return out as [WallGeometry, WallGeometry];
   }
@@ -359,8 +449,7 @@ export class Canyon {
     for (let i = 0; i < cols; i++) {
       const z = (i / (cols - 1)) * this.length;
       const fy = this.floorY(z);
-      const b = this.bounds(z, fy + 0.15);
-      const left = b.left - 0.25, right = b.right + 0.25;
+      const { left, right } = this.floorBounds(z);
       for (let j = 0; j < 40; j++) {
         ys[j] = lerp(fy, this.height, j / 39);
         const bb = this.bounds(z, ys[j]);
@@ -369,11 +458,9 @@ export class Canyon {
       for (let k = 0; k < rows; k++) {
         const u = k / (rows - 1);
         const x = lerp(left, right, u);
-        const edge = Math.abs(u - 0.5) * 2;
-        const bank = 0.42 * Math.pow(edge, 3.2) + 0.05 * fbm2(z * 0.7, u * 4, this.s[10], 2);
         const v = i * rows + k;
         position[v * 3] = x;
-        position[v * 3 + 1] = fy + bank - 0.12;
+        position[v * 3 + 1] = this.floorAt(z, u);
         position[v * 3 + 2] = z;
         uv[v * 2] = x; uv[v * 2 + 1] = z;
         sky[v] = skyView(clamp(x, colL[0] + 0.01, colR[0] - 0.01), fy, 0, ys, colL, colR, 40);
@@ -422,4 +509,17 @@ export function skyView(x: number, y: number, fromRow: number, ys: ArrayLike<num
   }
   if (b <= a) return 0;
   return clamp((Math.cos(a) - Math.cos(b)) / 2, 0, 1);
+}
+
+/**
+ * One flood-carved scoop per unit: from a sharp lip (1) the rock recedes upward
+ * in a long concave sweep (facing the light from the crack), then juts out
+ * again in a short, steep undercut to the next lip.
+ */
+export function lipProfile(u: number): number {
+  const f = u - Math.floor(u);
+  const cut = 0.8;
+  if (f < cut) return Math.pow(1 - f / cut, 1.7);
+  const k = (f - cut) / (1 - cut);
+  return Math.pow(k * k * (3 - 2 * k), 0.8);
 }

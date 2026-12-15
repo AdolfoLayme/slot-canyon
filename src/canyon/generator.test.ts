@@ -54,20 +54,38 @@ describe('canyon generator', () => {
 
   it('is a slot: a narrow crack above a wider belly', () => {
     let crack = 0, belly = 0, n = 0;
-    for (let z = 0; z < canyon.mouthStart; z += 1) {
+    for (let z = 0; z < canyon.length - 6; z += 1) {
       const top = canyon.bounds(z, canyon.height), mid = canyon.bounds(z, canyon.height * 0.4);
       crack += top.right - top.left; belly += mid.right - mid.left; n++;
       expect(top.right - top.left).toBeLessThan(2.6);
     }
-    expect(crack / n).toBeLessThan((belly / n) * 0.45);
+    expect(crack / n).toBeLessThan((belly / n) * 0.6);
     expect(canyon.height / (belly / n)).toBeGreaterThan(5);
   });
 
-  it('opens into a wide mouth at the far end', () => {
-    const end = canyon.bounds(canyon.length, canyon.height), floor = canyon.bounds(canyon.length, canyon.floorY(canyon.length) + 1);
-    expect(end.right - end.left).toBeGreaterThan(14);
-    expect(floor.right - floor.left).toBeGreaterThan(4);
-    expect(canyon.mouth(canyon.mouthStart - 1)).toBe(0);
+  it('carves scallops that meet in sharp ridges', () => {
+    // A ridge is a crest where the slope across the wall flips abruptly.
+    let ridges = 0;
+    for (let z = 4; z < canyon.length - 4; z += 2) {
+      for (let y = 2; y < canyon.height - 4; y += 0.05) {
+        const a = canyon.scallop(-1, z, y - 0.05), b = canyon.scallop(-1, z, y), c = canyon.scallop(-1, z, y + 0.05);
+        if (b > a && b > c && (b - a) / 0.05 > 0.35 && (b - c) / 0.05 > 0.35) ridges++;
+      }
+    }
+    expect(ridges).toBeGreaterThan(60);
+  });
+
+  it('opens into narrows with a stream channel near the end', () => {
+    const z = canyon.wetStart + 24;
+    const floor = canyon.bounds(z, canyon.floorY(z) + 0.6);
+    expect(floor.right - floor.left).toBeGreaterThan(2.4);
+    let under = 0, over = 0;
+    for (let u = 0.05; u < 0.95; u += 0.02) (canyon.floorAt(z, u) < canyon.waterY ? under++ : over++);
+    expect(under).toBeGreaterThan(4);
+    expect(over).toBeGreaterThan(4);
+    expect(canyon.wet(canyon.wetStart - 1)).toBe(0);
+    // The dry slot floor stays above the water.
+    for (let zz = canyon.wetStart - 20; zz < canyon.wetStart; zz += 1) for (let u = 0; u <= 1; u += 0.1) expect(canyon.floorAt(zz, u)).toBeGreaterThan(canyon.waterY);
   });
 
   it('carves overhangs, but not everywhere', () => {

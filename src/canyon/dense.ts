@@ -33,7 +33,14 @@ function sampleGrid(field: Float32Array, cols: number, rows: number, stride: num
  * Build a dense patch of one wall between two coarse columns, `fz` x `fy`
  * times finer than the coarse grid, covering every coarse row (floor to rim rock).
  */
-export function denseWall(w: WallGeometry, colStart: number, colEnd: number, fz: number, fy: number): DensePatch {
+export interface ExactWall {
+  /** Wall surface x at (z, y), evaluated exactly instead of interpolated. */
+  x(side: -1 | 1, z: number, y: number): number;
+  length: number;
+  height: number;
+}
+
+export function denseWall(w: WallGeometry, colStart: number, colEnd: number, fz: number, fy: number, exact?: ExactWall): DensePatch {
   const c0 = Math.max(0, colStart), c1 = Math.min(w.columns - 1, colEnd);
   const nc = (c1 - c0) * fz + 1, nr = (w.rows - 1) * fy + 1;
   const n = nc * nr;
@@ -44,7 +51,14 @@ export function denseWall(w: WallGeometry, colStart: number, colEnd: number, fz:
     for (let j = 0; j < nr; j++) {
       const v = j / fy;
       const k = i * nr + j;
-      for (let ch = 0; ch < 3; ch++) position[k * 3 + ch] = sampleGrid(w.position, w.columns, w.rows, 3, ch, u, v);
+      if (exact && v <= w.wallRows - 1 && (fz > 1 || fy > 1)) {
+        // Sharp scallop ridges would be rounded off by the spline: sample the surface itself.
+        const z = (u / (w.columns - 1)) * exact.length;
+        const y = w.bottom + (v / (w.wallRows - 1)) * (exact.height - w.bottom);
+        position[k * 3] = exact.x(w.side, z, y); position[k * 3 + 1] = y; position[k * 3 + 2] = z;
+      } else {
+        for (let ch = 0; ch < 3; ch++) position[k * 3 + ch] = sampleGrid(w.position, w.columns, w.rows, 3, ch, u, v);
+      }
       grid[k * 2] = u; grid[k * 2 + 1] = v;
       strata[k] = sampleGrid(w.strata, w.columns, w.rows, 1, 0, u, v);
       sky[k] = Math.max(0, sampleGrid(w.sky, w.columns, w.rows, 1, 0, u, v));

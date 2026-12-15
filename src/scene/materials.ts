@@ -4,6 +4,7 @@ import { DECODE_GLSL } from '../light/bakeFormat';
 import { SKY_GLSL, STRATA_GLSL } from '../light/model';
 import type { PbrSet } from './textures';
 import type { BakeSurface } from '../light/bake';
+import { CAUSTIC_GLSL } from './caustics';
 
 export interface SharedUniforms {
   uSunDepth: { value: THREE.Texture | null };
@@ -34,8 +35,8 @@ export interface SharedUniforms {
   uCamPos: { value: THREE.Vector3 };
   /** Distance over which GPU displacement fades out (start, end). */
   uDispFade: { value: THREE.Vector2 };
-  /** Surface of the lake beyond the mouth (for the high-water band on the rock). */
-  uLakeY: { value: number };
+  /** Surface of the stream in the narrows. */
+  uWaterY: { value: number };
 }
 
 export function createSharedUniforms(rimY: number, length: number): SharedUniforms {
@@ -64,11 +65,11 @@ export function createSharedUniforms(rimY: number, length: number): SharedUnifor
     uLength: { value: length },
     uCamPos: { value: new THREE.Vector3() },
     uDispFade: { value: new THREE.Vector2(14, 24) },
-    uLakeY: { value: -100 },
+    uWaterY: { value: -100 },
   };
 }
 
-const COMMON_FRAG = /* glsl */ `
+export const COMMON_FRAG = /* glsl */ `
 ${NOISE_GLSL}
 ${SUN_SHADOW_GLSL}
 ${TRIPLANAR_GLSL}
@@ -148,6 +149,7 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
       uDispAmp: { value: 0.02 },
       uDispScale: { value: 0.42 },
       uNormalScale: { value: 0.3 },
+      uWetStart: { value: 1e4 },
     },
     vertexShader: /* glsl */ `
       ${COMMON_VERT}
@@ -176,10 +178,12 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
     fragmentShader: /* glsl */ `
       ${COMMON_FRAG}
       ${STRATA_GLSL}
+      ${CAUSTIC_GLSL}
       uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tDisp;
       uniform float uDispScale;
       uniform float uLength;
-      uniform float uLakeY;
+      uniform float uWaterY;
+      uniform float uWetStart;
       uniform float uNormalScale;
       varying float vStrata;
       varying float vGroove;
@@ -215,13 +219,15 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
         albedo *= mix(vec3(1.0), vec3(0.8, 0.7, 0.68), vGroove * 0.5);
         albedo = mix(albedo, albedo * vec3(1.15, 1.08, 1.02), (1.0 - smoothstep(0.3, 2.5, p.y)) * 0.5);
         albedo *= pow(clamp(lumD, 0.3, 2.0), 0.3) * mix(vec3(1.0), detail / max(lumD, 0.05), 0.3);
-        // Towards the lake the rock weathers like the cliffs outside: fainter
-        // bedding and the pale band left by the lake's high water.
-        float outside = smoothstep(uLength - 9.0, uLength, p.z);
-        albedo = mix(albedo, mix(albedo, vec3(0.52, 0.32, 0.21) * mix(vec3(1.0), detail, 0.5), 0.5), outside);
-        float above = p.y - uLakeY;
-        float band = smoothstep(0.3, 0.7, above) * (1.0 - smoothstep(13.0, 14.0 + 4.0 * warp, above));
-        albedo = mix(albedo, vec3(0.64, 0.55, 0.45) * mix(vec3(1.0), detail, 0.5), band * outside * 0.9);
+        // Along the stream: a dark damp band, water stains and moss where seeps keep the rock wet.
+        float wetZone = smoothstep(uWetStart, uWetStart + 8.0, p.z);
+        float above = p.y - uWaterY;
+        float damp = (1.0 - smoothstep(0.25, 0.7 + 0.3 * warp, above)) * wetZone;
+        float seep = smoothstep(0.55, 0.8, vnoise(vec3(p.z * 0.6, p.y * 0.08, 11.0))) * (1.0 - smoothstep(0.0, 3.0 + 2.0 * warp, above));
+        albedo *= 1.0 - 0.38 * max(damp, seep * 0.7 * wetZone);
+        float mossN = fbm3(vec3(p.x * 2.0, p.y * 2.5, p.z * 2.0)) * 0.5 + vnoise(vec3(p.z * 0.4, p.y * 0.5, 5.0)) * 0.7;
+        float moss = smoothstep(0.55, 0.75, mossN) * (1.0 - smoothstep(0.1, 1.1 + seep * 1.5, above)) * smoothstep(-0.02, 0.06, above) * wetZone;
+        albedo = mix(albedo, vec3(0.16, 0.22, 0.07) * (0.7 + 0.6 * dot(detail, vec3(0.33))), moss * 0.85);
         albedo = clamp(albedo, 0.0, 0.85);
 
         vec3 nA = triNormal(tANor, pa, Ng, uNormalScale);
@@ -245,6 +251,17 @@ export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | nul
         // Bounce light arrives mostly from the sunlit rock around the crack:
         // bumps facing up-slot catch a little more of it.
         vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, Ng);
+        // In a slot the bounce light pours down from the sunlit rock near the
+        // crack: faces turned up glow warm orange, undercut faces turned down
+        // see only the deep, many-times-bounced light and go violet.
+        float up = clamp(N.y * 0.8 + 0.32, 0.0, 1.0);
+        // Near the floor the upturned faces see the dim slot around them, not the crack.
+        float ground = mix(0.25, uWaterY, wetZone);
+        up *= 0.45 + 0.55 * smoothstep(0.4, 3.0, p.y - ground);
+        indirect *= mix(vec3(0.5, 0.36, 0.6), vec3(1.7, 1.3, 0.85), up * up * (3.0 - 2.0 * up));
+        // Light thrown up by the stream dances on the rock just above it.
+        float rip = caustics(vec2(p.z * 2.2 + p.x * 0.6, p.y * 3.5), uTime * 0.8);
+        indirect *= 1.0 + wetZone * (rip - 0.35) * 0.35 * smoothstep(0.02, 0.12, above) * (1.0 - smoothstep(0.15, 0.7, above));
         vec3 col = albedo / 3.14159 * (direct + indirect);
         if (uDebug > 1.5) col = vec3(vis, max(dot(N, uSunDir), 0.0), max(dot(Ng, uSunDir), 0.0)) * 0.3;
         else if (uDebug > 0.5) col = vec3(fract(log2(dot(bakedIrradiance(), vec3(0.3, 0.6, 0.1)) + 1e-6) / 4.0), vGrid.y / 170.0, 0.0) * 0.2;
@@ -266,6 +283,7 @@ export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shar
       uBakeScale: { value: new THREE.Vector2(0.5, 1) },
       uDispAmp: { value: 0.02 },
       uDispScale: { value: 0.6 },
+      uWetStart: { value: 1e4 },
     },
     vertexShader: /* glsl */ `
       ${COMMON_VERT}
@@ -291,8 +309,31 @@ export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shar
       }`,
     fragmentShader: /* glsl */ `
       ${COMMON_FRAG}
+      ${CAUSTIC_GLSL}
       uniform sampler2D tSDiff, tSNor, tSArm;
       uniform float uDispScale;
+      uniform float uWaterY;
+      uniform float uWetStart;
+      // Sand grains: a cell pattern a few millimetres across, each grain its
+      // own colour (quartz, iron-stained, dark mineral) with a rounded top.
+      vec3 grains(vec2 x, out vec2 bump) {
+        vec2 n = floor(x), f = fract(x);
+        float best = 8.0; vec2 id = n, rv = vec2(0.0);
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+          vec2 g = vec2(float(i), float(j));
+          vec2 o = hash22c(n + g);
+          vec2 r = g + o - f;
+          float d = dot(r, r);
+          if (d < best) { best = d; id = n + g; rv = r; }
+        }
+        float h = hash22c(id + 17.0).x, k = hash22c(id + 41.0).y;
+        bump = rv * (1.0 - smoothstep(0.1, 0.5, best));
+        vec3 c = vec3(1.0);
+        if (h < 0.18) c = vec3(1.25, 1.22, 1.15);        // clear quartz
+        else if (h < 0.3) c = vec3(0.62, 0.42, 0.36);    // iron-stained
+        else if (h < 0.36) c = vec3(0.35, 0.33, 0.34);   // dark grains
+        return c * (0.85 + 0.3 * k);
+      }
       void main() {
         vec3 p = vWorld;
         vec2 suv = p.xz * uDispScale;
@@ -314,13 +355,37 @@ export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shar
         vec3 albedo = sandCol * mix(vec3(dot(detail, vec3(0.3, 0.5, 0.2))), detail, 0.5);
         albedo *= 1.0 - 0.12 * trough;
         albedo = mix(albedo, albedo * vec3(1.18, 1.12, 1.05), streak * 0.7);
+        // Individual grains, coarser in the troughs; they blur into the average far away.
+        vec2 gx = p.xz * mix(260.0, 160.0, trough);
+        float gAA = 1.0 - smoothstep(0.25, 0.7, fwidth(gx.x));
+        vec2 gb;
+        vec3 gc = grains(gx, gb);
+        albedo *= mix(vec3(1.0), gc, gAA * 0.85);
         vec3 nt = texture2D(tSNor, suv).xyz * 2.0 - 1.0;
-        vec3 N = normalize(vec3(nt.x * 0.8, 1.0, -nt.y * 0.8) + vec3(0.0, 0.0, -dRip * 0.012 * ripAA));
+        vec3 N = normalize(vec3(nt.x * 0.8 + gb.x * 0.9 * gAA, 1.0, -nt.y * 0.8 + gb.y * 0.9 * gAA) + vec3(0.0, 0.0, -dRip * 0.012 * ripAA));
         float ao = mix(1.0, texture2D(tSArm, suv).r, 0.7);
+        // The stream: wet sand at its edge, and a silty bed with caustics under it.
+        float depth = uWaterY - p.y;
+        float wetZone = smoothstep(uWetStart, uWetStart + 8.0, p.z);
+        float wet = smoothstep(-0.05, 0.005, depth) * wetZone;
+        albedo *= mix(1.0, 0.5, wet);
+        albedo = mix(albedo, albedo * vec3(0.8, 0.95, 0.85), smoothstep(0.0, 0.15, depth) * wetZone * 0.6);
         float vis = sunVisibilityPCF(p + vec3(0.0, 0.05, 0.0) + uSunDir * 0.08);
         vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
-        vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, vec3(0.0, 1.0, 0.0));
-        gl_FragColor = vec4(albedo / 3.14159 * (direct + indirect), 1.0);
+        // The floor sits deepest in the slot, under the overhangs: it sees less
+        // of the bright rock near the crack than the walls' upturned faces do.
+        vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, vec3(0.0, 1.0, 0.0)) * vec3(0.72, 0.6, 0.62);
+        // The outermost bake samples sit inside the foot of the walls and read
+        // too bright; the corner where sand meets rock is the darkest place.
+        float edge = abs(vGrid.y / 22.0 - 0.5) * 2.0;
+        indirect *= mix(1.0, 0.4, smoothstep(0.72, 1.0, edge));
+        vec3 col = albedo / 3.14159 * (direct + indirect);
+        if (depth > 0.0) col *= 1.0 + caustics(p.xz, uTime) * vis * 1.5 * wetZone * smoothstep(0.0, 0.05, depth);
+        // Sparkle: a few quartz grains catch the sun like glass.
+        vec3 V = normalize(cameraPosition - p);
+        float glint = pow(max(dot(reflect(-uSunDir, N), V), 0.0), 400.0) * step(1.2, gc.r) * gAA;
+        col += uSunColor * glint * vis * 0.4 * (1.0 - wet);
+        gl_FragColor = vec4(col, 1.0);
       }`,
   });
 }
