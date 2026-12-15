@@ -71,6 +71,8 @@ const VOLUME_FRAG = /* glsl */ `
     float jitter = fract(bn + uFrame * 0.61803399);
     vec3 inscatter = vec3(0.0);
     float trans = 1.0;
+    // Shafts only form while the sun stands high enough to reach down the slot.
+    float beamGate = smoothstep(0.7, 0.93, uSunDir.y);
     for (int i = 0; i < 128; i++) {
       if (i >= uSteps) break;
       float t = (float(i) + jitter) * stepLen;
@@ -84,7 +86,7 @@ const VOLUME_FRAG = /* glsl */ `
       // Sunlight is dimmed by the dust it already crossed on its way down.
       float sunT = exp(-uDensity * 0.35 * max(uRimY - p.y, 0.0) / max(uSunDir.y, 0.15));
       // Dust in the shade only catches the faint light that reaches its depth.
-      vec3 L = uSunColor * vis * sunT * phase + uAmbientIn * exp((p.y - uRimY) / 4.0);
+      vec3 L = uSunColor * (vis * sunT * phase * beamGate) + uAmbientIn * exp((p.y - uRimY) / 4.0);
       float a = exp(-s * stepLen);
       // Energy-conserving integration of each step (Hillaire 2015).
       inscatter += trans * L * (1.0 - a);

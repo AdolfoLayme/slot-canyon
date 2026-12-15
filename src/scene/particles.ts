@@ -50,7 +50,7 @@ void placeGrain(vec3 wp, float radius, float power, vec3 ambient) {
   // Energy is conserved: a bigger disc is a dimmer one.
   float energy = (px * px + 0.3) / (size * size);
   vBokeh = smoothstep(2.5, 8.0, size);
-  vColor = (uSunColor * vec3(1.0, 0.84, 0.68) * vis * phase + ambient) * power * energy * soft * uBright
+  vColor = (uSunColor * vec3(1.0, 0.84, 0.68) * (vis * phase * smoothstep(0.7, 0.93, uSunDir.y)) + ambient) * power * energy * soft * uBright
     * smoothstep(0.08, 0.3, depth) * (1.0 - smoothstep(26.0, 40.0, depth));
 }
 `;

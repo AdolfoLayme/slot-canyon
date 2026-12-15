@@ -20,7 +20,7 @@ export interface QualitySettings {
 }
 
 export const QUALITY: Record<Quality, QualitySettings> = {
-  low: { maxPixelRatio: 1, volumeScale: 0.33, volumeSteps: 24, shadow: [512, 2048], dust: 50000, sand: 20000, bloom: false, terrain: { wall: [1, 1], floor: [2, 2], radius: 1 } },
+  low: { maxPixelRatio: 1, volumeScale: 0.33, volumeSteps: 24, shadow: [1024, 3072], dust: 50000, sand: 20000, bloom: false, terrain: { wall: [1, 1], floor: [2, 2], radius: 1 } },
   medium: { maxPixelRatio: 1.5, volumeScale: 0.5, volumeSteps: 40, shadow: [1024, 4096], dust: 100000, sand: 40000, bloom: true, terrain: { wall: [3, 3], floor: [4, 3], radius: 1 } },
   high: { maxPixelRatio: 2, volumeScale: 0.5, volumeSteps: 64, shadow: [2048, 8192], dust: 200000, sand: 60000, bloom: true, terrain: { wall: [5, 5], floor: [6, 4], radius: 2 } },
 };
