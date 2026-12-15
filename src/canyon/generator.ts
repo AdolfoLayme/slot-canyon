@@ -74,7 +74,9 @@ export class Canyon {
   private readonly windows: number[];
 
   constructor(options: CanyonOptions = {}) {
-    const o = { ...DEFAULT_OPTIONS, ...options };
+    // Missing or undefined options fall back to the defaults.
+    const o = { ...DEFAULT_OPTIONS };
+    for (const [k, v] of Object.entries(options)) if (v !== undefined) (o as Record<string, number>)[k] = v;
     this.seed = o.seed >>> 0;
     this.length = o.length;
     this.height = o.height;

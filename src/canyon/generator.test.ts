@@ -141,3 +141,9 @@ describe('canyon generator', () => {
     }
   });
 });
+
+describe('options', () => {
+  it('treats an undefined seed as the default canyon', () => {
+    expect(new Canyon({ seed: undefined }).seed).toBe(new Canyon().seed);
+  });
+});
