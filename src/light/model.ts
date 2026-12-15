@@ -59,16 +59,16 @@ vec3 skyRadiance(vec3 d, vec3 sunDir) {
 // Navajo sandstone bedding colours (linear albedo), cycled along the strata coordinate.
 // Pinks, salmon, ochre and a few dark purple-red seams, as seen in Upper Antelope.
 const BANDS: { at: number; c: RGB }[] = [
-  { at: 0.0, c: [0.517, 0.313, 0.242] },
-  { at: 0.16, c: [0.600, 0.398, 0.307] },
-  { at: 0.3, c: [0.680, 0.530, 0.410] },
-  { at: 0.4, c: [0.620, 0.412, 0.319] },
-  { at: 0.52, c: [0.476, 0.264, 0.204] },
-  { at: 0.64, c: [0.565, 0.368, 0.285] },
-  { at: 0.74, c: [0.342, 0.179, 0.139] },
-  { at: 0.82, c: [0.542, 0.343, 0.266] },
-  { at: 0.92, c: [0.652, 0.469, 0.362] },
-  { at: 1.0, c: [0.517, 0.313, 0.242] },
+  { at: 0.0, c: [0.380, 0.243, 0.200] },
+  { at: 0.16, c: [0.445, 0.306, 0.252] },
+  { at: 0.3, c: [0.512, 0.403, 0.331] },
+  { at: 0.4, c: [0.459, 0.317, 0.261] },
+  { at: 0.52, c: [0.347, 0.207, 0.171] },
+  { at: 0.64, c: [0.418, 0.283, 0.234] },
+  { at: 0.74, c: [0.248, 0.141, 0.117] },
+  { at: 0.82, c: [0.400, 0.265, 0.219] },
+  { at: 0.92, c: [0.487, 0.358, 0.294] },
+  { at: 1.0, c: [0.380, 0.243, 0.200] },
 ];
 export const STRATA_PERIOD = 6.5;
 
@@ -94,6 +94,6 @@ ${BANDS.slice(1).map((b, i) => `  c = mix(c, vec3(${b.c.join(', ')}), smoothstep
 `;
 
 /** Albedo of the sand floor (linear). */
-export const SAND_ALBEDO: RGB = [0.55, 0.38, 0.26];
+export const SAND_ALBEDO: RGB = [0.5, 0.34, 0.24];
 
 export type { SunState };

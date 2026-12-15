@@ -112,14 +112,14 @@ export class Canyon {
   /** Lateral lean of the slot with height: this twist is what makes overhangs. */
   shift(z: number, y: number): number {
     const t = clamp(y / this.height, -0.05, 1);
-    const drift = (0.4 + 1.4 * t) * fbm2(z * 0.03 + 3.1, t * 1.35, this.s[1], 3) * 1.6;
-    const helix = 0.5 * t * Math.sin(z * 0.19 + t * 4.4 + this.phase[2]);
+    const drift = (0.3 + 0.8 * t) * fbm2(z * 0.03 + 3.1, t * 1.35, this.s[1], 3) * 1.6;
+    const helix = 0.3 * t * Math.sin(z * 0.19 + t * 4.4 + this.phase[2]);
     // Flood-carved lobes: the slot snakes sideways as it rises, so each wall
     // bulges over the other in turn. This is what reads as overlapping waves.
     const env = smoothstep(0.03, 0.2, t) * (1 - smoothstep(0.9, 1, t));
     const warp = fbm2(z * 0.045, y * 0.06, this.s[2], 2) * 2.6;
-    const lobes = 1.15 * env * Math.sin(y * 0.78 + z * 0.16 + this.phase[3] + warp)
-      + 0.45 * env * Math.sin(y * 1.9 - z * 0.23 + warp * 1.7);
+    const lobes = 0.75 * env * Math.sin(y * 0.78 + z * 0.16 + this.phase[3] + warp)
+      + 0.3 * env * Math.sin(y * 1.9 - z * 0.23 + warp * 1.7);
     const win = this.beamWindow(z, y);
     // Inside a window the slot stays plumb above the floor spot the beam lands on.
     const plumb = this.centerX(z - Math.tan((14 * Math.PI) / 180) * Math.max(y, 0)) - this.centerX(z);
@@ -154,7 +154,9 @@ export class Canyon {
     const warp = 1.4 * fbm2(z * 0.06, y * 0.07, seed, 2);
     const main = 0.5 + 0.5 * Math.sin((str / 0.82) * Math.PI * 2 + warp);
     const fine = 0.5 + 0.5 * Math.sin((str / 0.29) * Math.PI * 2 + warp * 2.1);
-    const amount = 0.045 + 0.12 * (0.5 + 0.5 * fbm2(z * 0.045, y * 0.04, seed + 7, 2));
+    // Flutes come in patches: most of the wall is smooth, flowing rock.
+    const patch = 0.5 + 0.5 * fbm2(z * 0.045, y * 0.04, seed + 7, 2);
+    const amount = 0.01 + 0.07 * smoothstep(0.5, 0.85, patch);
     const trough = main * main;
     // Only the main flutes go into geometry; the fine ones are shaded, not modelled,
     // so the mesh never undersamples them into moire.

@@ -80,17 +80,26 @@ describe('canyon generator', () => {
     expect(steep).toBeGreaterThan(0);
   });
 
-  it('cuts erosion grooves that follow the strata', () => {
-    // Groove depth repeats on a bedding period of about 0.8 m.
-    const z = 37;
-    const depths: number[] = [];
-    for (let y = 4; y < 14; y += 0.05) depths.push(canyon.groove(1, z, y).depth);
-    const max = Math.max(...depths), min = Math.min(...depths);
-    expect(max - min).toBeGreaterThan(0.03);
-    let crossings = 0;
-    const mean = (max + min) / 2;
-    for (let i = 1; i < depths.length; i++) if ((depths[i - 1] - mean) * (depths[i] - mean) < 0) crossings++;
-    expect(crossings).toBeGreaterThan(10);
+  it('cuts erosion grooves that follow the strata, in patches', () => {
+    // Where flutes are cut, depth repeats on a bedding period of about 0.8 m;
+    // most of the wall stays smooth.
+    const ranges: number[] = [];
+    let fluted = 0;
+    for (let z = 5; z < 95; z += 1) {
+      const depths: number[] = [];
+      for (let y = 4; y < 14; y += 0.05) depths.push(canyon.groove(1, z, y).depth);
+      const max = Math.max(...depths), min = Math.min(...depths);
+      ranges.push(max - min);
+      if (max - min > 0.03) {
+        let crossings = 0;
+        const mean = (max + min) / 2;
+        for (let i = 1; i < depths.length; i++) if ((depths[i - 1] - mean) * (depths[i] - mean) < 0) crossings++;
+        if (crossings > 10) fluted++;
+      }
+    }
+    expect(fluted).toBeGreaterThan(3);
+    ranges.sort((a, b) => a - b);
+    expect(ranges[Math.floor(ranges.length / 2)]).toBeLessThan(0.06);
   });
 
   it('emits consistent, finite wall buffers that close over the rim', () => {

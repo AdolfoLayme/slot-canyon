@@ -127,13 +127,14 @@ for (let i = 0; i < S; i++) {
 console.log(`traced ${S * N} rays in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
 
 // Monte Carlo noise in the bounce light is low-frequency enough to smooth away:
-// two passes of a [1 2 1] filter on each surface's own grid.
+// one pass of a [1 2 1] filter on each surface's own grid, which keeps the
+// light and shade of each fold.
 const surfaces = [...wallDims, floorDims];
 function smooth(field: Float32Array) {
   let base = 0;
   const tmp = new Float32Array(field.length);
   for (const d of surfaces) {
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 1; pass++) {
       for (const [dc, dr] of [[1, 0], [0, 1]]) {
         tmp.set(field);
         for (let r = 0; r < d.rows; r++) for (let c = 0; c < d.cols; c++) {
