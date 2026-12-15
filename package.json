@@ -7,14 +7,17 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bake": "tsx scripts/bake.ts"
   },
   "dependencies": {
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "three-mesh-bvh": "0.10.1"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",
     "playwright": "^1.66.0",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vite": "^8.4.3",
     "vite-plugin-singlefile": "^2.3.4",
