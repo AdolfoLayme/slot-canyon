@@ -147,8 +147,15 @@ export class Canyon {
 
   /** x extent of the floor mesh (u = 0 and u = 1) at z. */
   floorBounds(z: number): { left: number; right: number } {
-    const b = this.bounds(z, this.floorY(z) + 0.15);
-    return { left: b.left - 0.25, right: b.right + 0.25 };
+    // Reach under the foot of both walls, recesses included, so no gap opens
+    // between sand and rock.
+    const fy = this.floorY(z);
+    let left = Infinity, right = -Infinity;
+    for (let y = fy - 0.2; y <= fy + 0.9; y += 0.1) {
+      const b = this.bounds(z, y);
+      left = Math.min(left, b.left); right = Math.max(right, b.right);
+    }
+    return { left: left - 0.3, right: right + 0.3 };
   }
 
   /** Centre of the stream channel across the floor (0..1). */
