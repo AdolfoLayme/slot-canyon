@@ -49,4 +49,24 @@ describe('SlotDiorama procedural geometry', () => {
       expect(wall.sky[i]).toBeLessThanOrEqual(1.0);
     }
   });
+
+  it('banks sand gently upward around boulder sediment mounds', () => {
+    const d = new SlotDiorama();
+    const base = d.buildFloor(QUALITY_RES.low);
+    const mz = 19.0;
+    const mx = d.centerX(mz) + 0.6;
+    const banked = d.buildFloor(QUALITY_RES.low, [{ x: mx, z: mz, rx: 0.55, rz: 0.55, height: 0.06 }]);
+
+    let maxDelta = 0;
+    let farChanged = false;
+    for (let i = 0; i < base.position.length; i += 3) {
+      const dy = banked.position[i + 1] - base.position[i + 1];
+      if (dy > maxDelta) maxDelta = dy;
+      const dist = Math.hypot(base.position[i] - mx, base.position[i + 2] - mz);
+      if (dist > 3.0 && Math.abs(dy) > 1e-6) farChanged = true;
+    }
+    expect(maxDelta).toBeGreaterThan(0.025);
+    expect(maxDelta).toBeLessThanOrEqual(0.07);
+    expect(farChanged).toBe(false);
+  });
 });

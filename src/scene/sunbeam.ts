@@ -1,5 +1,5 @@
-// Volumetric golden Antelope sunbeam, bokeh dust motes glowing strictly inside
-// the shaft, and a delicate falling sand stream drifting off an upper canyon ledge.
+// Volumetric golden Antelope sunbeam, microscopic sunlit dust motes,
+// and a whisper-fine falling sand trickle drifting off an upper canyon ledge.
 import * as THREE from 'three';
 import type { SlotDiorama } from '../canyon/diorama';
 import { mulberry32 } from '../canyon/noise';
@@ -7,6 +7,7 @@ import type { CanyonUniforms } from './materials';
 
 export interface SunbeamSystem {
   group: THREE.Group;
+  setPixelRatio(dpr: number): void;
   update(time: number, wind: number, sunDir: THREE.Vector3, beamPos: THREE.Vector3, beamStrength: number): void;
   dispose(): void;
 }
@@ -19,8 +20,7 @@ export function createSunbeamSystem(
   const group = new THREE.Group();
   const rand = mulberry32(diorama.seed ^ 0xbeef42);
 
-  // 1) Multi-layered soft volumetric light shaft (crossed curved ribbons + core cone
-  //    with animated 3D wispy dust curtains & view-angle Fresnel edge fade so no hard edges ever show).
+  // 1) Multi-layered soft volumetric light shaft with Fresnel edge fade & animated dust wisps
   const beamGroup = new THREE.Group();
   const beamHeight = diorama.height + 1.5;
 
@@ -73,28 +73,22 @@ export function createSunbeamSystem(
 
       void main() {
         vec3 V = normalize(cameraPosition - vWorld);
-        // Smooth view-angle falloff hides cylinder/ribbon silhouettes completely
-        float edgeView = pow(abs(dot(normalize(vNormal), V)), 1.65);
-
-        // Vertical fade: intensifies near the narrow upper sky slit & gently splashes onto sand floor
+        float edgeView = pow(abs(dot(normalize(vNormal), V)), 1.75);
         float vFade = smoothstep(0.0, 0.14, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
 
-        // Animated fine dust curtains drifting downward & sideways with wind
         float driftY = uTime * (0.14 + uWind * 0.18);
         float driftX = uTime * (0.04 + uWind * 0.12);
         float rays = n2(vec2(vUv.x * 16.0 + driftX, vUv.y * 2.2 + driftY * 0.4));
         float wisp = n2(vec2(vUv.x * 9.0 - driftX * 0.7, vUv.y * 6.5 + driftY));
         float curtain = 0.58 + 0.42 * (rays * 0.65 + wisp * 0.35);
 
-        // Warm golden-amber core transitioning to soft luminous apricot haze
-        vec3 col = mix(vec3(1.15, 0.65, 0.25), uSunColor * vec3(1.35, 1.08, 0.82), smoothstep(0.08, 0.85, vUv.y));
-        float alpha = edgeView * vFade * curtain * 0.24 * uBeamStrength;
+        vec3 col = mix(vec3(1.12, 0.64, 0.24), uSunColor * vec3(1.30, 1.04, 0.78), smoothstep(0.08, 0.85, vUv.y));
+        float alpha = edgeView * vFade * curtain * 0.21 * uBeamStrength;
         gl_FragColor = vec4(col * alpha, alpha);
       }
     `,
   });
 
-  // Concentric tapered cylinders for smooth volumetric radial density (inner hot core + outer soft halo)
   const coreGeo = new THREE.CylinderGeometry(0.18, 0.58, beamHeight, 32, 1, true);
   coreGeo.translate(0, beamHeight * 0.5 - 0.35, 0);
   const outerGeo = new THREE.CylinderGeometry(0.36, 1.05, beamHeight, 32, 1, true);
@@ -107,40 +101,43 @@ export function createSunbeamSystem(
   beamGroup.add(coreMesh, outerMesh);
   group.add(beamGroup);
 
-  // 2) 3,200 bokeh dust motes & falling sand grains illuminated strictly inside the golden shaft!
-  const nMotes = Math.round(3200 * density);
+  // 2) Microscopic suspended dust motes & whisper-fine falling sand veil inside the sunbeam
+  const nMotes = Math.round(2800 * density);
   const motePos = new Float32Array(nMotes * 3);
-  const moteSeed = new Float32Array(nMotes * 3); // [phase, size, fallSpeed]
+  // aSeed: [phase, sizePxFactor, fallSpeed, kind (0 = suspended dust, 1 = fine falling sand)]
+  const moteSeed = new Float32Array(nMotes * 4);
 
   const baseCx = diorama.centerX(diorama.beamZ);
   for (let i = 0; i < nMotes; i++) {
-    const isSandTrickle = i < nMotes * 0.28;
+    const isSandTrickle = i < nMotes * 0.36;
     if (isSandTrickle) {
-      // Delicate falling curtains of fine desert sand pouring off an upper rim ledge
-      const r = Math.pow(rand(), 0.7) * 0.42;
+      // Narrow gossamer veil of microscopic desert sand grains trickling off one upper rim lip
+      const r = Math.pow(rand(), 1.15) * 0.22;
       const a = rand() * Math.PI * 2;
-      motePos[i * 3] = baseCx + Math.cos(a) * r;
+      motePos[i * 3] = baseCx - 0.14 + Math.cos(a) * r;
       motePos[i * 3 + 1] = rand() * 11.5;
       motePos[i * 3 + 2] = diorama.beamZ + Math.sin(a) * r;
-      moteSeed[i * 3] = rand() * 6.283;
-      moteSeed[i * 3 + 1] = 0.65 + rand() * 1.1;
-      moteSeed[i * 3 + 2] = 0.55 + rand() * 0.95; // faster downward trickle
+      moteSeed[i * 4] = rand() * 6.283;
+      moteSeed[i * 4 + 1] = 0.42 + rand() * 0.45; // whisper-fine 1..2.4 px grain
+      moteSeed[i * 4 + 2] = 0.72 + rand() * 0.85; // steady fine trickle
+      moteSeed[i * 4 + 3] = 1.0;
     } else {
-      // Drifting golden dust motes distributed along the sunbeam column & nearby air
-      const r = Math.pow(rand(), 0.55) * 1.55;
+      // Microscopic drifting dust motes visible only inside the sunlit beam core
+      const r = Math.pow(rand(), 0.75) * 1.15;
       const a = rand() * Math.PI * 2;
       motePos[i * 3] = baseCx + Math.cos(a) * r;
-      motePos[i * 3 + 1] = 0.2 + rand() * 12.0;
+      motePos[i * 3 + 1] = 0.25 + rand() * 11.8;
       motePos[i * 3 + 2] = diorama.beamZ + Math.sin(a) * r;
-      moteSeed[i * 3] = rand() * 6.283;
-      moteSeed[i * 3 + 1] = 0.8 + rand() * 2.1;
-      moteSeed[i * 3 + 2] = 0.04 + rand() * 0.14;
+      moteSeed[i * 4] = rand() * 6.283;
+      moteSeed[i * 4 + 1] = 0.48 + Math.pow(rand(), 1.6) * 0.65; // ultra-delicate pinprick
+      moteSeed[i * 4 + 2] = 0.03 + rand() * 0.09;
+      moteSeed[i * 4 + 3] = 0.0;
     }
   }
 
   const moteGeo = new THREE.BufferGeometry();
   moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
-  moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeed, 3));
+  moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeed, 4));
 
   const moteMat = new THREE.ShaderMaterial({
     transparent: true,
@@ -153,56 +150,69 @@ export function createSunbeamSystem(
       uSunColor: shared.uSunColor,
       uBeamPos: shared.uBeamPos,
       uBeamStrength: shared.uBeamStrength,
+      uDpr: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
-      attribute vec3 aSeed;
+      attribute vec4 aSeed;
       uniform float uTime;
       uniform float uWind;
       uniform vec3 uSunDir;
       uniform vec3 uBeamPos;
       uniform float uBeamStrength;
+      uniform float uDpr;
       varying float vBright;
-      varying float vBlur;
+      varying float vKind;
       void main() {
         float phase = aSeed.x;
+        float sizeScale = aSeed.y;
         float fall = aSeed.z;
+        float kind = aSeed.w;
         vec3 p = position;
         float t = uTime;
-        // Loop vertical fall cleanly from y=12 down to floor y=0.15
-        p.y = mod(p.y - t * fall * (0.7 + uWind * 0.9) + 12.0, 11.8) + 0.18;
-        float swirl = 0.08 + uWind * 0.18;
-        p.x += sin(t * 0.75 + phase + p.y * 0.5) * swirl;
-        p.z += cos(t * 0.62 + phase * 1.4 + p.y * 0.4) * swirl;
 
-        // Distance from the tilted sunbeam axis (passing through uBeamPos along uSunDir)
+        p.y = mod(p.y - t * fall * (0.7 + uWind * 0.85) + 12.0, 11.8) + 0.16;
+        float swirl = mix(0.06 + uWind * 0.15, 0.015 + uWind * 0.04, kind);
+        p.x += sin(t * 0.72 + phase + p.y * 0.55) * swirl;
+        p.z += cos(t * 0.58 + phase * 1.4 + p.y * 0.45) * swirl;
+
+        // Illuminate strictly inside the tilted sunbeam cone
         vec3 rel = p - uBeamPos;
         float along = max(dot(rel, uSunDir), 0.0);
         vec3 axisPt = uBeamPos + uSunDir * along;
         float radial = length(p - axisPt);
-        float coneR = mix(0.68, 0.24, clamp(along / 13.0, 0.0, 1.0));
-        float inBeam = exp(-pow(radial / coneR, 2.2));
-        float twinkle = 0.55 + 0.45 * sin(t * 3.8 + phase * 4.0);
+        float coneR = mix(0.56, 0.22, clamp(along / 13.0, 0.0, 1.0));
+        float inBeam = exp(-pow(radial / coneR, 2.4));
+        float twinkle = 0.60 + 0.40 * sin(t * 3.4 + phase * 4.0);
 
-        vBright = inBeam * twinkle * uBeamStrength;
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         float dist = max(-mv.z, 0.35);
-        vBlur = smoothstep(2.6, 0.6, dist);
-        gl_PointSize = clamp((aSeed.y * 9.5) / dist * (1.0 + vBlur * 1.4), 1.0, 16.0);
+        // Fade out gently before touching the camera lens so no chunky blobs ever cross the frame
+        float nearFade = smoothstep(0.65, 2.1, dist);
+        float farFade = 1.0 - smoothstep(10.0, 18.0, dist);
+
+        vBright = inBeam * twinkle * uBeamStrength * nearFade * farFade;
+        vKind = kind;
+        float basePx = (sizeScale * 3.2 * uDpr) / pow(dist, 0.78);
+        gl_PointSize = clamp(basePx, 1.0, (kind > 0.5 ? 2.6 : 3.4) * uDpr);
         gl_Position = projectionMatrix * mv;
       }
     `,
     fragmentShader: /* glsl */ `
       uniform vec3 uSunColor;
       varying float vBright;
-      varying float vBlur;
+      varying float vKind;
       void main() {
         if (vBright < 0.015) discard;
         vec2 c = gl_PointCoord * 2.0 - 1.0;
-        float r2 = dot(c, c);
+        // Subtle vertical micro-streak on falling sand grains, soft pinprick on suspended dust
+        vec2 sc = vKind > 0.5 ? vec2(c.x * 1.65, c.y * 0.85) : c;
+        float r2 = dot(sc, sc);
         if (r2 > 1.0) discard;
-        float circle = exp(-r2 * mix(4.2, 1.8, vBlur));
-        vec3 col = mix(vec3(1.0, 0.72, 0.38), uSunColor * 1.6, circle);
-        float a = circle * vBright * 0.85;
+        float core = exp(-r2 * mix(4.8, 3.6, vKind));
+        vec3 warmSand = vec3(1.0, 0.72, 0.38);
+        vec3 dustCol = mix(warmSand, uSunColor * 1.25, core * 0.65);
+        vec3 col = mix(dustCol, warmSand * 1.15, vKind);
+        float a = core * vBright * mix(0.42, 0.32, vKind);
         gl_FragColor = vec4(col * a, a);
       }
     `,
@@ -218,6 +228,9 @@ export function createSunbeamSystem(
 
   return {
     group,
+    setPixelRatio(dpr) {
+      moteMat.uniforms.uDpr.value = dpr;
+    },
     update(_time, _wind, sunDir, beamPos, beamStrength) {
       beamGroup.position.copy(beamPos);
       quat.setFromUnitVectors(up, sunDir);

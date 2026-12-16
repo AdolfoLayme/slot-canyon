@@ -1,5 +1,5 @@
 // Physically-inspired PBR shaders for sculpted Navajo sandstone walls,
-// granular quartz sand, fractured river cobbles, and dynamic multi-bounce canyon light.
+// wet/dry quartz sand, embedded river cobbles, and dynamic multi-bounce canyon light.
 import * as THREE from 'three';
 import { CAUSTIC_GLSL } from './caustics';
 import type { PbrSet } from './textures';
@@ -24,6 +24,8 @@ export interface CanyonUniforms {
   uSunBias: { value: number };
   uDepthPass: { value: number };
   uClipY: { value: number };
+  uContactMap: { value: THREE.Texture | null };
+  uContactBounds: { value: THREE.Vector4 };
 }
 
 export function createCanyonUniforms(waterY: number, streamStart: number): CanyonUniforms {
@@ -47,10 +49,12 @@ export function createCanyonUniforms(waterY: number, streamStart: number): Canyo
     uSunBias: { value: 0.00055 },
     uDepthPass: { value: 0 },
     uClipY: { value: -100 },
+    uContactMap: { value: null },
+    uContactBounds: { value: new THREE.Vector4(-8, -1, 1 / 16, 1 / 32) },
   };
 }
 
-const SHARED_GLSL = /* glsl */ `
+export const SHARED_GLSL = /* glsl */ `
 float hash31(vec3 p) {
   p = fract(p * 0.1031);
   p += dot(p, p.yzx + 33.33);
@@ -117,33 +121,70 @@ uniform float uStreamStart;
 uniform float uTime;
 uniform float uDepthPass;
 uniform float uClipY;
+uniform sampler2D uContactMap;
+uniform vec4 uContactBounds;
 
+vec4 sampleContact(vec2 xz) {
+  vec2 uv = (xz - uContactBounds.xy) * uContactBounds.zw;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return vec4(0.0);
+  return texture(uContactMap, uv);
+}
+
+// True PCSS (Percentage-Closer Soft Shadows) with Interleaved Gradient Noise Vogel disk:
+// close occluders (cobbles/boulders) cast crisp contact shadows while the 15 m canyon rim
+// overhead casts a wide, photographic, distance-feathered penumbra.
 float sampleSunShadow(vec3 worldPos, vec3 Ng, float NoL) {
-  float slopeBias = uSunBias + (1.0 - clamp(NoL, 0.0, 1.0)) * 0.0014;
-  vec4 sc = uSunMatrix * vec4(worldPos + Ng * 0.045 + uSunDir * 0.04, 1.0);
+  float slopeBias = uSunBias + (1.0 - clamp(NoL, 0.0, 1.0)) * 0.0011;
+  vec4 sc = uSunMatrix * vec4(worldPos + Ng * 0.032 + uSunDir * 0.025, 1.0);
   vec3 proj = sc.xyz / sc.w * 0.5 + 0.5;
-  if (proj.x < 0.002 || proj.x > 0.998 || proj.y < 0.002 || proj.y > 0.998 || proj.z > 0.999) {
+  if (proj.x < 0.004 || proj.x > 0.996 || proj.y < 0.004 || proj.y > 0.996 || proj.z > 0.999) {
     return 0.0;
   }
   float cur = proj.z - slopeBias;
-  // Interleaved gradient noise rotation for smooth, staircase-free 12-tap Poisson PCF penumbra
+
+  // Per-pixel Interleaved Gradient Noise angle to eliminate regular banding
   float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
   float ca = cos(ang), sa = sin(ang);
   mat2 rot = mat2(ca, -sa, sa, ca);
-  vec2 spread = uSunTexel * 2.6;
-  const vec2 disk[12] = vec2[12](
-    vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696,  0.457),
-    vec2(-0.203,  0.621), vec2( 0.962, -0.195), vec2( 0.473, -0.480),
-    vec2( 0.519,  0.767), vec2( 0.185, -0.893), vec2( 0.507,  0.064),
-    vec2( 0.896,  0.412), vec2(-0.322, -0.933), vec2(-0.792, -0.598)
+
+  // 1) Blocker search (8 taps across a wide search footprint to measure rim/rock distance)
+  const vec2 searchDisk[8] = vec2[8](
+    vec2(-0.24,  0.18), vec2( 0.41, -0.15), vec2(-0.18, -0.52), vec2( 0.58,  0.34),
+    vec2(-0.72,  0.22), vec2( 0.16,  0.80), vec2( 0.78, -0.48), vec2(-0.56, -0.76)
+  );
+  vec2 searchRad = uSunTexel * 16.0;
+  float blockerSum = 0.0;
+  float blockers = 0.0;
+  for (int i = 0; i < 8; i++) {
+    vec2 off = rot * searchDisk[i] * searchRad;
+    float d = texture(uSunDepth, clamp(proj.xy + off, vec2(0.002), vec2(0.998))).r;
+    if (d < cur) {
+      blockerSum += d;
+      blockers += 1.0;
+    }
+  }
+  if (blockers < 0.5) return 1.0;
+
+  // Orthographic linear depth delta -> physical blocker distance -> soft penumbra radius
+  float avgBlocker = blockerSum / blockers;
+  float blockerDist = clamp(cur - avgBlocker, 0.0, 0.42);
+  float penumbraTexels = clamp(1.8 + blockerDist * 74.0, 1.8, 22.0);
+  vec2 spread = uSunTexel * penumbraTexels;
+
+  // 2) 16-tap rotated Vogel-disk PCF for creamy, artifact-free soft penumbra
+  const vec2 pcfDisk[16] = vec2[16](
+    vec2( 0.177,  0.000), vec2(-0.226,  0.207), vec2( 0.034, -0.394), vec2( 0.324,  0.345),
+    vec2(-0.528, -0.059), vec2( 0.427, -0.415), vec2(-0.072,  0.652), vec2(-0.461, -0.542),
+    vec2( 0.752,  0.097), vec2(-0.625,  0.509), vec2( 0.145, -0.836), vec2( 0.556,  0.684),
+    vec2(-0.908, -0.178), vec2( 0.727, -0.606), vec2(-0.181,  0.955), vec2(-0.682, -0.712)
   );
   float sum = 0.0;
-  for (int i = 0; i < 12; i++) {
-    vec2 off = rot * disk[i] * spread;
-    float d = texture(uSunDepth, proj.xy + off).r;
+  for (int i = 0; i < 16; i++) {
+    vec2 off = rot * pcfDisk[i] * spread;
+    float d = texture(uSunDepth, clamp(proj.xy + off, vec2(0.002), vec2(0.998))).r;
     sum += cur <= d ? 1.0 : 0.0;
   }
-  return sum / 12.0;
+  return sum / 16.0;
 }
 
 float ggxD(float NoH, float rough) {
@@ -154,10 +195,20 @@ float ggxD(float NoH, float rough) {
 }
 
 /**
- * Calibrated Antelope / Narrows multi-bounce lighting:
- * - Strong shadow-mapped direct sun
- * - Rich fiery tangerine/amber radiosity bounce ONLY on upward-lit & beam-adjacent rock
- * - Deep espresso-violet / cool slate shadow crevices so sculptural relief pops dramatically!
+ * Physical porous-surface wetting response:
+ * water filling surface pores increases internal absorption, darkening luminance
+ * dramatically while enriching chromatic saturation instead of washing out to flat grey.
+ */
+vec3 applyPorousWet(vec3 dryCol, float wetAmt, float darkenStrength) {
+  vec3 richWet = pow(max(dryCol, vec3(0.004)), vec3(1.30)) * vec3(0.27, 0.24, 0.21);
+  return mix(dryCol, richWet, clamp(wetAmt * darkenStrength, 0.0, 1.0));
+}
+
+/**
+ * Calibrated canyon multi-bounce lighting:
+ * - Shadow-mapped direct sun
+ * - Warm Navajo radiosity bounce on upward-lit & beam-adjacent rock
+ * - Deep espresso-violet / cool slate shadow crevices so sculptural relief pops
  */
 vec3 shadeCanyon(
   vec3 p,
@@ -175,48 +226,49 @@ vec3 shadeCanyon(
   float NoL = max(dot(N, uSunDir), 0.0);
   float shadow = sampleSunShadow(p, Ng, NoL);
 
-  float f0 = mix(0.03, 0.06, wetAmount);
+  float f0 = mix(0.03, 0.065, wetAmount);
   vec3 H = normalize(V + uSunDir);
   float NoH = max(dot(N, H), 0.0);
   float VoH = max(dot(V, H), 0.0);
   float F = f0 + (1.0 - f0) * pow(1.0 - VoH, 5.0);
   float spec = ggxD(NoH, rough) * F / max(4.0 * NoV, 0.08);
-  vec3 direct = (albedo / 3.14159 + vec3(spec) * (1.0 - rough * 0.5)) * uSunColor * uSunStrength * NoL * shadow;
+  // Smooth terminator wrap avoids hard geometric shadow seams on rounded boulders
+  float termWrap = smoothstep(0.0, 0.10, max(dot(Ng, uSunDir), 0.0));
+  vec3 direct = (albedo / 3.14159 + vec3(spec) * (1.0 - rough * 0.45)) * uSunColor * (uSunStrength * 0.82) * NoL * shadow * termWrap;
 
-  // 1) Upper-slit warm Navajo bounce: intense fiery orange on upward-facing curved fins,
-  //    falling off steeply underneath overhangs (Antelope's signature gold-over-violet contrast!)
-  float upFace = smoothstep(-0.12, 0.82, N.y);
-  float slitLight = pow(clamp(skyVis, 0.0, 1.0), 1.65);
+  // 1) Upper-slit warm Navajo bounce (stronger cross-canyon wall radiosity fills shadow edges naturally)
+  float upFace = smoothstep(-0.14, 0.80, N.y);
+  float slitLight = pow(clamp(skyVis, 0.0, 1.0), 1.45);
   float grottoOpen = smoothstep(uStreamStart - 0.8, uStreamStart + 4.5, p.z);
-  vec3 fieryBounce = mix(vec3(0.85, 0.22, 0.04), vec3(1.18, 0.52, 0.14), upFace) * (0.65 + 0.70 * finBoost);
-  vec3 upperIndirect = albedo * fieryBounce * slitLight * (0.14 + 0.86 * upFace) * (0.38 + 0.44 * uBeamStrength);
+  vec3 fieryBounce = mix(vec3(0.86, 0.25, 0.06), vec3(1.18, 0.54, 0.16), upFace) * (0.68 + 0.65 * finBoost);
+  vec3 upperIndirect = albedo * fieryBounce * slitLight * (0.18 + 0.82 * upFace) * (0.42 + 0.44 * uBeamStrength);
 
-  // 2) Floor sun-pool radiosity: intense golden-amber bounce radiating UP from the sunbeam landing spot!
+  // 2) Floor sun-pool radiosity radiating up from the sunbeam landing spot
   vec3 toPool = uBeamPos - p;
   float poolDist = length(toPool);
   vec3 poolDir = toPool / max(poolDist, 0.05);
   float poolAtten = uBeamStrength * 2.4 / (1.0 + 0.34 * poolDist * poolDist);
   float poolNdot = clamp(dot(N, poolDir) * 0.85 + 0.15, 0.0, 1.0);
-  vec3 poolBounce = albedo * vec3(1.45, 0.52, 0.10) * poolAtten * poolNdot;
+  vec3 poolBounce = albedo * vec3(1.42, 0.54, 0.12) * poolAtten * poolNdot;
 
-  // 3) Cool cerulean sky fill from the slit (stronger in the open grotto, crisp in shadows)
-  vec3 skyCol = mix(uSkyZenith, uSkyHorizon, 0.38);
-  vec3 skyFill = albedo * skyCol * slitLight * (0.08 + 0.36 * grottoOpen) * (0.18 + 0.82 * upFace);
+  // 3) Cool cerulean sky fill from the canyon opening (natural soft skylight into shadowed banks)
+  vec3 skyCol = mix(uSkyZenith, uSkyHorizon, 0.42);
+  vec3 skyFill = albedo * skyCol * slitLight * (0.12 + 0.48 * grottoOpen) * (0.24 + 0.76 * upFace);
 
-  // Specular wet sky/wall reflection on damp rocks & cobbles
+  // Specular wet film sky/canyon reflection on damp sand, walls & river cobbles
   vec3 R = reflect(-V, N);
   float fresnelV = f0 + (1.0 - f0) * pow(1.0 - NoV, 5.0);
-  vec3 wetEnv = mix(uBounceColor * 0.18, skyCol * 0.85, clamp(R.y * 0.7 + 0.3, 0.0, 1.0));
-  vec3 envSpec = wetEnv * fresnelV * (0.2 + 0.8 * skyVis) * mix(0.12, 1.55, wetAmount) * (1.0 - rough);
+  vec3 wetEnv = mix(uBounceColor * 0.24, skyCol * 0.92, clamp(R.y * 0.75 + 0.25, 0.0, 1.0));
+  vec3 envSpec = wetEnv * fresnelV * (0.24 + 0.76 * skyVis) * mix(0.10, 1.85, wetAmount) * pow(max(1.0 - rough, 0.0), 1.35);
 
-  // Deep dramatic overhang shadow floor (rich espresso-violet in dry slot, cool dark slate in grotto)
+  // Deep overhang shadow floor (rich translucent color, never dead black slab)
   float underHang = smoothstep(0.1, -0.65, N.y);
-  vec3 shadowCol = mix(uShadowTint, vec3(0.06, 0.10, 0.15), grottoOpen * 0.6);
-  vec3 deepAmbient = albedo * shadowCol * (0.13 + 0.16 * underHang);
+  vec3 shadowCol = mix(uShadowTint * 1.15, vec3(0.085, 0.135, 0.185), grottoOpen * 0.62);
+  vec3 deepAmbient = albedo * shadowCol * (0.17 + 0.16 * underHang);
 
-  // Strongly sculpt crevices with cavity AO^1.85 so dark cracks pop like a real photograph!
-  float aoSculpt = pow(clamp(ao, 0.06, 1.0), 1.85);
-  vec3 indirect = (upperIndirect + poolBounce + skyFill + deepAmbient) * aoSculpt + envSpec * ao;
+  // Sculpt crevices with cavity AO^1.75 so contact seams & cracks stay rich while open shadow stays readable
+  float aoSculpt = pow(clamp(ao, 0.06, 1.0), 1.75);
+  vec3 indirect = (upperIndirect + poolBounce + skyFill + deepAmbient) * aoSculpt + envSpec * clamp(ao, 0.2, 1.0);
 
   // Subtle turquoise-water bounce light onto damp overhangs above the stream
   float aboveWater = p.y - uWaterY;
@@ -277,7 +329,6 @@ export function createWallMaterial(wallA: PbrSet, wallB: PbrSet, shared: CanyonU
       varying float vViewZ;
 
       vec3 navajoStrata(float s) {
-        // Rich, saturated Antelope & Zion Navajo sandstone bands (no washed-out beige!)
         vec3 c0 = vec3(0.42, 0.14, 0.06); // deep burnt sienna
         vec3 c1 = vec3(0.68, 0.28, 0.10); // rich Navajo amber-orange
         vec3 c2 = vec3(0.76, 0.44, 0.20); // warm golden-ochre seam
@@ -318,7 +369,7 @@ export function createWallMaterial(wallA: PbrSet, wallB: PbrSet, shared: CanyonU
         float s = vStrata + warp * 0.85;
         vec3 albedo = navajoStrata(s);
 
-        // Anti-aliased fine sedimentary laminae (fades cleanly with distance — zero moire!)
+        // Anti-aliased fine sedimentary laminae
         float nearFade = 1.0 - smoothstep(5.0, 15.0, dist);
         float lam1 = s * 8.5 + sin(p.z * 1.3 + s * 0.8) * 0.4;
         float lam2 = s * 22.0 + warp * 4.0;
@@ -330,33 +381,38 @@ export function createWallMaterial(wallA: PbrSet, wallB: PbrSet, shared: CanyonU
 
         albedo *= detailFactor;
 
-        // Warm ochre-tan sandstone modulation in the grotto stream walls (like Zion Narrows)
+        // Warm ochre-tan modulation in the grotto stream walls
         float grotto = smoothstep(uStreamStart - 1.0, uStreamStart + 4.0, p.z);
-        albedo = mix(albedo, albedo * vec3(1.04, 1.08, 0.95), grotto * 0.38);
+        albedo = mix(albedo, albedo * vec3(1.03, 1.06, 0.94), grotto * 0.35);
         albedo *= mix(0.76, 1.15, vFin);
 
-        // Wet waterline band, water-seep streaks, and damp velvety moss
+        // Capillary wet waterline band, vertical water-seep streaks, and localized dark seep moss
+        float waterZone = smoothstep(uStreamStart - 1.8, uStreamStart + 0.2, p.z);
         float above = p.y - uWaterY;
-        float wetBand = grotto * (1.0 - smoothstep(0.06, 0.55 + 0.25 * warp, above));
-        float seep = grotto * smoothstep(0.58, 0.82, vnoise3(vec3(p.z * 0.95, p.y * 0.18, 9.2)))
-                   * (1.0 - smoothstep(0.0, 2.2 + 1.0 * warp, above));
-        float wetAmt = clamp(max(wetBand, seep * 0.6), 0.0, 1.0);
-        albedo *= mix(1.0, 0.44, wetAmt);
+        float capWave = fbm3(vec3(p.z * 1.6, p.y * 1.2, p.x * 1.6)) * 0.18;
+        float wetBand = waterZone * (1.0 - smoothstep(0.02, 0.44 + capWave, above));
+        float seep = grotto * smoothstep(0.62, 0.84, vnoise3(vec3(p.z * 0.95, p.y * 0.18, 9.2)))
+                   * (1.0 - smoothstep(0.0, 1.9 + 0.8 * warp, above));
+        float wetAmt = clamp(max(wetBand, seep * 0.58), 0.0, 1.0);
+        albedo = applyPorousWet(albedo, wetAmt, 0.98);
 
-        float mossNoise = fbm3(vec3(p.x * 2.8, p.y * 3.2, p.z * 2.8));
+        // Localized deep dark-emerald canyon moss (strictly in wet seep pockets, never a wide green wash)
+        float mossNoise = fbm3(vec3(p.x * 3.1, p.y * 3.4, p.z * 3.1));
+        float mossPatch = smoothstep(0.60, 0.78, mossNoise);
         float mossMask = grotto
-          * smoothstep(0.48, 0.68, mossNoise)
-          * smoothstep(-0.02, 0.08, above)
-          * (1.0 - smoothstep(0.18, 1.15 + seep * 1.0, above))
-          * clamp(Ng.y * 0.8 + 0.55, 0.0, 1.0);
-        vec3 mossCol = vec3(0.09, 0.19, 0.05) * (0.7 + 0.65 * vnoise3(p * 18.0));
+          * mossPatch
+          * smoothstep(0.02, 0.10, above)
+          * (1.0 - smoothstep(0.18, 0.75 + seep * 0.7, above))
+          * clamp(Ng.y * 0.9 + 0.38, 0.0, 1.0);
+        float mossTex = vnoise3(p * 24.0);
+        vec3 mossCol = mix(vec3(0.032, 0.072, 0.018), vec3(0.072, 0.130, 0.030), mossTex);
         albedo = mix(albedo, mossCol, mossMask * 0.84);
 
         vec3 nA = triNormal(tANor, pA, Ng, 1.1);
         vec3 nB = triNormal(tBNor, pB, Ng, 0.95);
         vec3 N = normalize(mix(nA, nB, blendB * 0.6));
 
-        // Clean distance-faded strata micro-relief bump (zero grazing-angle shimmering!)
+        // Distance-faded strata micro-relief bump
         float ridgeH = (band1 * 0.0022 * aa1 + band2 * 0.0008 * aa2) * nearFade * (1.0 - mossMask * 0.7);
         vec3 dpx = dFdx(p), dpy = dFdy(p);
         float dhx = dFdx(ridgeH), dhy = dFdy(ridgeH);
@@ -367,18 +423,18 @@ export function createWallMaterial(wallA: PbrSet, wallB: PbrSet, shared: CanyonU
           N = normalize(N - grad);
         }
 
-        float rough = clamp(mix(scanArm.g * 0.92, 0.22, wetAmt * 0.85), 0.18, 0.96);
-        rough = mix(rough, 0.92, mossMask);
+        float rough = clamp(mix(scanArm.g * 0.92, 0.16, wetAmt * 0.92), 0.14, 0.96);
+        rough = mix(rough, 0.93, mossMask);
         float ao = clamp(vAO * mix(0.52, 1.0, scanArm.r), 0.12, 1.0);
 
-        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, vFin, wetAmt);
+        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, vFin, wetAmt * (1.0 - mossMask * 0.7));
 
         // Animated water caustics underwater & softly bounced onto wet overhangs
         float subMask = grotto * smoothstep(0.04, -0.05, above);
-        float reflCausticMask = grotto * smoothstep(-0.02, 0.12, above) * (1.0 - smoothstep(0.25, 2.0, above)) * clamp(-N.y * 0.7 + 0.45, 0.0, 1.0);
+        float reflCausticMask = grotto * smoothstep(-0.02, 0.10, above) * (1.0 - smoothstep(0.22, 1.45, above)) * clamp(-N.y * 0.7 + 0.45, 0.0, 1.0);
         if (subMask > 0.01 || reflCausticMask > 0.01) {
           float cVal = caustics(p.xz * 1.45 + vec2(0.0, p.y * 0.3), uTime);
-          col += albedo * vec3(0.35, 0.85, 0.82) * cVal * (subMask * 0.75 + reflCausticMask * 0.28) * (0.35 + 0.65 * vSky);
+          col += albedo * vec3(0.32, 0.82, 0.80) * cVal * (subMask * 0.72 + reflCausticMask * 0.18) * (0.35 + 0.65 * vSky);
         }
 
         // Subtle atmospheric depth in the far grotto bend
@@ -443,64 +499,113 @@ export function createFloorMaterial(sand: PbrSet, shared: CanyonUniforms): THREE
         vec3 p = vWorld;
         float dist = length(cameraPosition - p);
 
+        vec4 contact = sampleContact(p.xz);
+        float rockAO = contact.r;
+        float siltBank = contact.g;
+        float vegSub = contact.b;
+
         vec2 uv1 = p.xz * 0.95;
         vec2 uv2 = p.xz * 2.6 + vec2(0.41, 0.73);
         vec3 s1 = texture(tSandDiff, uv1).rgb;
         vec3 s2 = texture(tSandDiff, uv2).rgb;
         vec3 arm1 = texture(tSandArm, uv1).rgb;
 
-        // Warm ochre desert sand in dry cathedral -> clean pale cream-buff river sand on the cobble bar!
-        float grotto = smoothstep(uStreamStart - 1.5, uStreamStart + 2.5, p.z);
-        vec3 drySandCol = mix(vec3(0.64, 0.39, 0.22), vec3(0.72, 0.65, 0.54), grotto * 0.85);
+        // Unified warm Navajo terracotta sand -> warm river-buff sandstone sand on dry upper banks
+        float grotto = smoothstep(uStreamStart - 1.2, uStreamStart + 3.2, p.z);
+        float waterZone = smoothstep(uStreamStart - 1.8, uStreamStart + 0.2, p.z);
+        float patchVar = fbm3(vec3(p.x * 0.85, 0.5, p.z * 0.85));
+        vec3 dryCathedral = vec3(0.54, 0.32, 0.18);
+        vec3 dryBank = mix(vec3(0.49, 0.33, 0.21), vec3(0.43, 0.30, 0.20), patchVar);
+        vec3 drySandCol = mix(dryCathedral, dryBank, grotto * 0.80);
+
         float scanLum = dot(mix(s1, s2, 0.45), vec3(0.299, 0.587, 0.114));
-        vec3 albedo = drySandCol * clamp(scanLum / 0.46, 0.65, 1.32);
+        vec3 albedo = drySandCol * clamp(scanLum / 0.45, 0.66, 1.26);
 
-        // Tactile individual sand grains visible up close
+        // Multi-scale granular quartz & micro-pebble grit (sharper up close, denser near stone junctions)
         float grainFine = hash31(floor(vec3(p.x * 280.0, 1.0, p.z * 280.0)));
-        float grainMed = vnoise3(vec3(p.x * 64.0, 2.3, p.z * 64.0));
-        float distFade = 1.0 - smoothstep(1.8, 8.5, dist);
-        albedo *= 1.0 + ((grainFine - 0.5) * 0.28 + (grainMed - 0.5) * 0.18) * distFade;
+        float grainCoarse = vnoise3(vec3(p.x * 58.0, 2.3, p.z * 58.0));
+        float pebbleSpeck = smoothstep(0.64, 0.90, vnoise3(vec3(p.x * 36.0, 5.7, p.z * 36.0)));
+        float distFade = 1.0 - smoothstep(1.8, 9.0, dist);
+        albedo *= 1.0 + ((grainFine - 0.5) * 0.28 + (grainCoarse - 0.5) * 0.22) * distFade;
+        // Darker gritty mineral silt & coarse quartz pebbles accumulate tightly around boulder seams
+        vec3 siltCol = mix(vec3(0.20, 0.14, 0.10), vec3(0.30, 0.24, 0.18), pebbleSpeck);
+        albedo = mix(albedo, siltCol, clamp(siltBank * (0.50 + 0.36 * pebbleSpeck), 0.0, 0.80));
 
-        // Capillary wet sand rim right along the stream edge
+        // Calibrated real-scale capillary wet sand gradient (active from the very head of the stream!):
+        // Dry light powdery sand (above > 0.15 m) -> unmistakable dark glossy wet shoreline (0..0.07 m) -> dark wet riverbed
         float above = p.y - uWaterY;
-        float wetRim = grotto * (1.0 - smoothstep(0.01, 0.20, above));
-        float sub = grotto * smoothstep(0.02, -0.04, above);
-        albedo *= mix(1.0, 0.56, wetRim * (1.0 - sub * 0.35));
+        float capNoise = (fbm3(vec3(p.x * 2.6, 1.4, p.z * 2.6)) - 0.5) * 0.07 + (grainCoarse - 0.5) * 0.022;
+        float wickBoost = 0.05 * siltBank + 0.045 * vegSub;
+        float dampTop = 0.155 + capNoise + wickBoost;
+        float dampAmt = waterZone * (1.0 - smoothstep(0.02, dampTop, above));
+        float satWet = waterZone * (1.0 - smoothstep(-0.005, 0.070 + capNoise * 0.5 + 0.025 * siltBank, above));
+        float sub = waterZone * smoothstep(0.012, -0.040, above);
+
+        // True porous darkening + chromatic enrichment for wet & submerged sand
+        float totalWetColor = clamp(max(dampAmt, sub), 0.0, 1.0);
+        albedo = applyPorousWet(albedo, totalWetColor, 1.0);
+        // Distinct darker glistening capillary tide-line right where water laps the sandbar
+        float meniscusEdge = satWet * (1.0 - sub);
+        albedo *= 1.0 - 0.26 * meniscusEdge;
+        float deepSilt = sub * smoothstep(-0.10, -0.55, above) * (0.65 + 0.35 * patchVar);
+        albedo = mix(albedo, albedo * vec3(0.72, 0.74, 0.68), deepSilt * 0.45);
+
+        // Damp organic humus & earthy mossy-soil substrate beneath every fern, sedge, and moss tuft
+        float soilBreak = fbm3(vec3(p.x * 7.2, 3.1, p.z * 7.2));
+        float microSoil = vnoise3(vec3(p.x * 32.0, 4.4, p.z * 32.0));
+        float humusMask = smoothstep(0.06, 0.54, vegSub + (soilBreak - 0.5) * 0.28) * (1.0 - sub * 0.9);
+        float mossFloorMask = smoothstep(0.42, 0.86, vegSub + (soilBreak - 0.45) * 0.34) * (1.0 - sub);
+        vec3 darkHumus = vec3(0.072, 0.052, 0.032) * (0.72 + 0.56 * microSoil);
+        vec3 dampMossSoil = mix(vec3(0.038, 0.068, 0.020), vec3(0.068, 0.115, 0.030), microSoil);
+        albedo = mix(albedo, darkHumus, humusMask * 0.92);
+        albedo = mix(albedo, dampMossSoil, mossFloorMask * 0.72);
 
         vec3 n1 = texture(tSandNor, uv1).xyz * 2.0 - 1.0;
         vec3 n2 = texture(tSandNor, uv2).xyz * 2.0 - 1.0;
+        float gritAmp = 0.44 + 0.42 * siltBank + 0.38 * humusMask;
         vec2 gGrad = vec2(
           hash31(floor(vec3(p.x * 260.0 + 1.0, 3.0, p.z * 260.0))) - grainFine,
           hash31(floor(vec3(p.x * 260.0, 3.0, p.z * 260.0 + 1.0))) - grainFine
-        ) * 0.42 * distFade;
+        ) * gritAmp * distFade;
+        // Saturated water film smooths powdery micro-grains so the wet rim gleams realistically
+        float filmSmooth = 1.0 - 0.52 * meniscusEdge * (1.0 - humusMask);
         vec3 N = normalize(vec3(
-          Ng.x + (n1.x * 0.65 + n2.x * 0.38) + gGrad.x,
+          Ng.x + (n1.x * 0.65 + n2.x * 0.38 + gGrad.x) * filmSmooth,
           Ng.y,
-          Ng.z + (n1.y * 0.65 + n2.y * 0.38) + gGrad.y
+          Ng.z + (n1.y * 0.65 + n2.y * 0.38 + gGrad.y) * filmSmooth
         ));
 
-        float rough = mix(clamp(arm1.g * 0.94, 0.72, 0.96), 0.22, wetRim * (1.0 - sub * 0.4));
-        float ao = clamp(vAO * mix(0.68, 1.0, arm1.r), 0.22, 1.0);
-        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, 0.0, wetRim);
+        // Roughness: powdery matte dry sand (0.92) -> damp (0.34) -> glossy glistening waterline (0.09)
+        float dryRough = clamp(arm1.g * 0.96, 0.82, 0.96);
+        float rough = mix(dryRough, 0.34, dampAmt * 0.88);
+        rough = mix(rough, 0.09, meniscusEdge);
+        rough = mix(rough, 0.24, sub);
+        rough = mix(rough, 0.95, max(humusMask * 0.85, mossFloorMask));
 
-        // True surface-conforming sunlit golden pool where the midday Antelope beam hits the dry sand!
+        // Contact AO from canyon walls, nestled rocks, and plant root crowns
+        float rockShadow = mix(1.0, 0.26, rockAO);
+        float ao = clamp(vAO * mix(0.68, 1.0, arm1.r) * rockShadow * (1.0 - 0.34 * humusMask), 0.12, 1.0);
+        float wetSheen = clamp(max(meniscusEdge, dampAmt * 0.56) * (1.0 - humusMask * 0.85) * (1.0 - sub * 0.55), 0.0, 1.0);
+        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, 0.0, wetSheen);
+
+        // Surface-conforming sunlit golden pool where the midday ray hits the dry sand (avoid blowing out sunlit sand)
+        float shadow = sampleSunShadow(p, Ng, max(dot(N, uSunDir), 0.0));
         float beamR = length(p.xz - uBeamPos.xz);
         float beamSpot = exp(-beamR * beamR * 2.4) * uBeamStrength * (1.0 - grotto);
-        col += albedo * vec3(1.55, 0.98, 0.44) * beamSpot * (0.65 + 0.35 * max(dot(N, uSunDir), 0.0));
+        col += albedo * vec3(1.15, 0.72, 0.32) * beamSpot * (1.0 - shadow * 0.55) * (0.65 + 0.35 * max(dot(N, uSunDir), 0.0));
 
-        // Micro-quartz sand sparkles in sunlit areas
+        // Micro-quartz sand sparkles on dry sunlit grains
         vec3 V = normalize(cameraPosition - p);
         vec3 H = normalize(V + uSunDir);
         float glintCell = hash31(floor(vec3(p.x * 220.0, 7.0, p.z * 220.0)));
-        float glint = step(0.962, glintCell) * pow(max(dot(N, H), 0.0), 28.0) * distFade;
-        float shadow = sampleSunShadow(p, Ng, max(dot(N, uSunDir), 0.0));
-        col += uSunColor * glint * (0.18 + (shadow + beamSpot) * 1.6) * (1.0 - sub);
+        float glint = step(0.964, glintCell) * pow(max(dot(N, H), 0.0), 28.0) * distFade;
+        col += uSunColor * glint * (0.14 + (shadow + beamSpot) * 1.35) * (1.0 - totalWetColor * 0.88) * (1.0 - humusMask);
 
-        // Animated golden-turquoise underwater caustics on the riverbed
+        // Animated golden-turquoise underwater caustics on the dark wet riverbed
         if (sub > 0.01) {
           float cVal = caustics(p.xz * 1.55, uTime);
-          float depthFade = exp(-max(0.0, -above) * 0.9);
-          col += albedo * vec3(0.45, 0.92, 0.88) * cVal * sub * depthFade * (0.35 + 0.85 * shadow + 0.55 * vSky);
+          float depthFade = exp(-max(0.0, -above) * 0.85);
+          col += albedo * vec3(0.45, 0.95, 0.90) * cVal * sub * depthFade * (0.38 + 0.85 * shadow + 0.55 * vSky) * rockShadow;
         }
 
         if (uDepthPass > 0.5) {
@@ -525,6 +630,7 @@ export function createStoneMaterial(rock: PbrSet, shared: CanyonUniforms, isGrav
       attribute vec3 iColor;
       attribute float iSeed;
       attribute float iSky;
+      attribute float iFloorY;
       varying vec3 vWorld;
       varying vec3 vNormal;
       varying vec3 vLocal;
@@ -532,6 +638,7 @@ export function createStoneMaterial(rock: PbrSet, shared: CanyonUniforms, isGrav
       varying float vAO;
       varying float vSeed;
       varying float vSky;
+      varying float vFloorY;
       varying float vViewZ;
       void main() {
         vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
@@ -542,6 +649,7 @@ export function createStoneMaterial(rock: PbrSet, shared: CanyonUniforms, isGrav
         vAO = aAO;
         vSeed = iSeed;
         vSky = iSky;
+        vFloorY = iFloorY;
         vec4 mv = viewMatrix * wp;
         vViewZ = -mv.z;
         gl_Position = projectionMatrix * mv;
@@ -558,6 +666,7 @@ export function createStoneMaterial(rock: PbrSet, shared: CanyonUniforms, isGrav
       varying float vAO;
       varying float vSeed;
       varying float vSky;
+      varying float vFloorY;
       varying float vViewZ;
 
       void main() {
@@ -566,40 +675,80 @@ export function createStoneMaterial(rock: PbrSet, shared: CanyonUniforms, isGrav
         vec3 p = vWorld;
         vec3 lp = vLocal * 2.4 + vec3(vSeed * 19.3, vSeed * 7.1, vSeed * 11.7);
 
-        // Rich mineral grain & crystalline flecks
+        // Rich mineral grain, weathered iron mottling, and crystalline flecks
         float speck = vnoise3(lp * 24.0) * 0.55 + vnoise3(lp * 62.0) * 0.45;
         float blotch = fbm3(lp * 2.6);
-        vec3 scanT = triSample(tRockDiff, p * 1.2 + vSeed, Ng).rgb;
+        vec3 scanT = triSample(tRockDiff, p * 1.25 + vSeed, Ng).rgb;
         float scanL = dot(scanT, vec3(0.299, 0.587, 0.114));
-        vec3 albedo = vColor * (0.72 + 0.42 * speck) * (0.76 + 0.42 * blotch) * clamp(scanL / 0.38, 0.72, 1.28);
+        vec3 albedo = vColor * (0.72 + 0.42 * speck) * (0.76 + 0.42 * blotch) * clamp(scanL / 0.40, 0.70, 1.24);
 
-        // Hair-thin subtle quartz veins on ~30% of larger river cobbles (never chalky stripes!)
-        float vein = 1.0 - smoothstep(0.0, 0.012, abs(sin(dot(lp, vec3(2.4, 4.9, 1.8)) * 2.8 + blotch * 3.2)));
-        albedo = mix(albedo, vec3(0.84, 0.82, 0.78), vein * step(0.68, fract(vSeed * 9.31)) * ${isGravel ? '0.0' : '0.28'});
+        // Subtle mineral stratification / quartz veins on a subset of larger stones
+        float vein = 1.0 - smoothstep(0.0, 0.011, abs(sin(dot(lp, vec3(2.4, 4.9, 1.8)) * 2.8 + blotch * 3.2)));
+        albedo = mix(albedo, vec3(0.68, 0.65, 0.60), vein * step(0.70, fract(vSeed * 9.31)) * ${isGravel ? '0.0' : '0.24'});
 
-        // Wet shoreline darkening + glossy sheen near & below waterline
-        float grotto = smoothstep(uStreamStart - 1.5, uStreamStart + 1.5, p.z);
+        // Rock-to-sand seam: sand & damp river silt nestle organically onto the lowest 0..8.5 cm of the stone
+        float grotto = smoothstep(uStreamStart - 1.4, uStreamStart + 2.2, p.z);
+        float waterZone = smoothstep(uStreamStart - 1.8, uStreamStart + 0.2, p.z);
+        float sandDist = p.y - vFloorY;
+        float seamNoise = (fbm3(p * 8.5 + vec3(vSeed * 5.1, 1.3, vSeed * 3.7)) - 0.5) * 0.055 + (speck - 0.5) * 0.018;
+        float sandSeamAO = mix(${isGravel ? '0.46' : '0.24'}, 1.0, smoothstep(-0.015, ${isGravel ? '0.055' : '0.16'}, sandDist + seamNoise * 0.6));
+        float sandCrust = (1.0 - smoothstep(-0.015, ${isGravel ? '0.032' : '0.088'}, sandDist + seamNoise))
+                        * smoothstep(-0.45, 0.30, Ng.y);
+
+        // Matching dry sand color before wetness is applied so rock-sand seam welds seamlessly
+        vec3 matchingSand = mix(vec3(0.52, 0.31, 0.18), vec3(0.45, 0.31, 0.20), grotto * 0.85) * (0.80 + 0.38 * speck);
+        albedo = mix(albedo, matchingSand, sandCrust * ${isGravel ? '0.54' : '0.84'});
+
+        // Calibrated dry-crown vs dark glossy wet lower skirt on river stones:
+        // Above +0.15 m = clearly lighter matte dry rock; 0..+0.095 m = dark glossy capillary wet band; <0 = dark submerged stone
         float above = p.y - uWaterY;
-        float wetAmt = grotto * (1.0 - smoothstep(0.01, 0.14, above));
-        float sub = grotto * smoothstep(0.02, -0.02, above);
-        albedo *= mix(1.0, 0.50, wetAmt);
+        float capWave = (fbm3(p * 4.2 + vec3(vSeed * 11.3, 0.0, vSeed * 6.7)) - 0.5) * 0.075;
+        float wetBand = waterZone * (1.0 - smoothstep(0.02, 0.145 + capWave, above));
+        float satStone = waterZone * (1.0 - smoothstep(-0.005, 0.085 + capWave * 0.55, above));
+        // Capillary wicking climbs ~10 cm up from wet sand bases on shore stones
+        float baseWick = waterZone * (1.0 - smoothstep(0.0, 0.105, sandDist + seamNoise * 0.5))
+                       * (1.0 - smoothstep(0.04, 0.24, above)) * 0.92;
+        float wetAmt = clamp(max(wetBand, baseWick), 0.0, 1.0);
+        float sub = waterZone * smoothstep(0.012, -0.025, above);
 
-        // Velvety moss patch on top of larger emergent boulders
+        // Unmistakable physical wet stone darkening & deep saturation
+        albedo = applyPorousWet(albedo, max(wetAmt, sub), 1.0);
+        // Extra dark glistening waterline band right at water contact
+        albedo *= 1.0 - 0.26 * satStone * (1.0 - sub * 0.35);
+
+        // Subtle organic waterline biofilm / dark mineral stain right around the stream surface
+        float bioRing = waterZone
+          * smoothstep(-0.16, -0.01, above)
+          * (1.0 - smoothstep(0.01, 0.08 + capWave * 0.45, above))
+          * smoothstep(0.34, 0.70, blotch);
+        albedo = mix(albedo, albedo * vec3(0.54, 0.62, 0.38), bioRing * ${isGravel ? '0.36' : '0.56'});
+
+        // Subtle dark river moss clinging only to sheltered damp boulder pockets
         float topUp = smoothstep(0.45, 0.85, Ng.y);
-        float moss = ${isGravel ? '0.0' : '1.0'} * grotto * topUp * smoothstep(0.03, 0.14, above) * (1.0 - smoothstep(0.2, 0.65, above)) * smoothstep(0.54, 0.74, blotch);
-        albedo = mix(albedo, vec3(0.10, 0.21, 0.05), moss * 0.8);
+        float moss = ${isGravel ? '0.0' : '1.0'} * grotto * topUp
+          * smoothstep(0.03, 0.12, above)
+          * (1.0 - smoothstep(0.18, 0.48, above))
+          * smoothstep(0.58, 0.76, blotch);
+        vec3 mossCol = mix(vec3(0.035, 0.078, 0.020), vec3(0.075, 0.135, 0.032), speck);
+        albedo = mix(albedo, mossCol, moss * 0.82);
 
-        vec3 N = triNormal(tRockNor, p * (1.25 + ${isGravel ? '1.8' : '0.45'}) + vSeed, Ng, ${isGravel ? '0.7' : '1.05'});
-        float rough = mix(0.82, 0.16, wetAmt * (1.0 - sub * 0.35));
-        rough = mix(rough, 0.92, moss);
+        vec3 N = triNormal(tRockNor, p * (1.28 + ${isGravel ? '1.8' : '0.48'}) + vSeed, Ng, ${isGravel ? '0.72' : '1.08'});
+        // Dry matte stone (0.86) -> damp (0.30) -> glossy glistening wet film (0.08) -> submerged wet stone (0.20)
+        float rough = mix(0.86, 0.28, wetAmt);
+        rough = mix(rough, 0.08, satStone * (1.0 - sub * 0.65));
+        rough = mix(rough, 0.20, sub);
+        rough = mix(rough, 0.90, sandCrust * (1.0 - wetAmt * 0.78));
+        rough = mix(rough, 0.94, moss);
 
-        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, vAO, vSky, 0.0, wetAmt);
+        float ao = clamp(vAO * sandSeamAO, 0.12, 1.0);
+        float wetSheen = clamp(max(satStone, wetAmt * 0.65) * (1.0 - sub * 0.65) * (1.0 - moss * 0.85), 0.0, 1.0);
+        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, 0.0, wetSheen);
 
         if (sub > 0.01) {
           float cVal = caustics(p.xz * 1.55, uTime);
-          float depthFade = exp(-max(0.0, -above) * 0.9);
+          float depthFade = exp(-max(0.0, -above) * 0.85);
           float shadow = sampleSunShadow(p, Ng, max(dot(N, uSunDir), 0.0));
-          col += albedo * vec3(0.45, 0.92, 0.88) * cVal * sub * depthFade * (0.35 + 0.85 * shadow + 0.55 * vSky);
+          col += albedo * vec3(0.45, 0.95, 0.90) * cVal * sub * depthFade * (0.38 + 0.85 * shadow + 0.55 * vSky) * sandSeamAO;
         }
 
         if (uDepthPass > 0.5) {

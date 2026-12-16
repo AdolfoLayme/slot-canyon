@@ -62,7 +62,7 @@ export class RenderPipeline {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
     });
-    this.shadowCam = new THREE.OrthographicCamera(-18, 18, 18, -18, 0.5, 52);
+    this.shadowCam = new THREE.OrthographicCamera(-17, 17, 17, -17, 0.5, 48);
     this.shadowMat = new THREE.MeshDepthMaterial();
     this.shadowMat.side = THREE.DoubleSide;
 
@@ -224,14 +224,25 @@ export class RenderPipeline {
     this.bloomB.setSize(bw, bh);
   }
 
-  updateShadows(scene: THREE.Scene, shared: CanyonUniforms, centerZ: number, centerX: number): void {
+  updateShadows(
+    scene: THREE.Scene,
+    shared: CanyonUniforms,
+    centerZ: number,
+    centerX: number,
+    excludeFromShadow: readonly THREE.Object3D[] = []
+  ): void {
     if (!this.shadowDirty) return;
     this.shadowDirty = false;
     const sunDir = shared.uSunDir.value;
-    this.shadowCam.position.set(centerX + sunDir.x * 26, 7.5 + sunDir.y * 26, centerZ + sunDir.z * 26);
+    this.shadowCam.position.set(centerX + sunDir.x * 25, 7.5 + sunDir.y * 25, centerZ + sunDir.z * 25);
     this.shadowCam.lookAt(centerX, 4.5, centerZ);
     this.shadowCam.updateMatrixWorld();
     this.shadowCam.updateProjectionMatrix();
+
+    // Hide transparent/volumetric objects (sky dome, water surface, light-beam cylinders & dust)
+    // so only solid rock, sand, boulders and foliage cast physical sun shadows.
+    const prevVis = excludeFromShadow.map(o => o.visible);
+    for (let i = 0; i < excludeFromShadow.length; i++) excludeFromShadow[i].visible = false;
 
     const prevOverride = scene.overrideMaterial;
     scene.overrideMaterial = this.shadowMat;
@@ -240,6 +251,8 @@ export class RenderPipeline {
     this.renderer.render(scene, this.shadowCam);
     this.renderer.setRenderTarget(null);
     scene.overrideMaterial = prevOverride;
+
+    for (let i = 0; i < excludeFromShadow.length; i++) excludeFromShadow[i].visible = prevVis[i];
 
     shared.uSunDepth.value = this.shadowRT.depthTexture;
     shared.uSunMatrix.value.multiplyMatrices(this.shadowCam.projectionMatrix, this.shadowCam.matrixWorldInverse);

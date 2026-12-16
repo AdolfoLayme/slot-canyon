@@ -4,6 +4,7 @@ import './style.css';
 import { QUALITY_RES, SlotDiorama, type WallMeshData, type FloorMeshData } from './canyon/diorama';
 import { loadSet } from './scene/textures';
 import { createCanyonUniforms, createFloorMaterial, createWallMaterial } from './scene/materials';
+import { buildContactField, createEmptyContactField, type ContactField } from './scene/contact';
 import { createRockSystem, type RockSystem } from './scene/rocks';
 import { createFoliageSystem, type FoliageSystem } from './scene/foliage';
 import { createWaterSystem, type WaterSystem } from './scene/water';
@@ -117,6 +118,9 @@ function init(): void {
   let rocks: RockSystem | null = null;
   let foliage: FoliageSystem | null = null;
   let sunbeam: SunbeamSystem | null = null;
+  let contactField: ContactField = createEmptyContactField(diorama.length);
+  shared.uContactMap.value = contactField.texture;
+  shared.uContactBounds.value.copy(contactField.bounds);
 
   const pipeline = new RenderPipeline(renderer, {
     shadowSize: QUALITY_CONFIGS[quality].shadowSize,
@@ -133,22 +137,27 @@ function init(): void {
     if (rocks) { scene.remove(rocks.group); rocks.dispose(); rocks = null; }
     if (foliage) { scene.remove(foliage.group); foliage.dispose(); foliage = null; }
     if (sunbeam) { scene.remove(sunbeam.group); sunbeam.dispose(); sunbeam = null; }
+    contactField.dispose();
 
     const res = QUALITY_RES[tier];
     const cfg = QUALITY_CONFIGS[tier];
 
-    const westMesh = new THREE.Mesh(wallBufferGeo(diorama.buildWall(-1, res)), wallMat);
-    const eastMesh = new THREE.Mesh(wallBufferGeo(diorama.buildWall(1, res)), wallMat);
-    const floorMesh = new THREE.Mesh(floorBufferGeo(diorama.buildFloor(res)), floorMat);
-    const nearCap = new THREE.Mesh(wallBufferGeo(diorama.buildEndWall(false)), wallMat);
-    const farCap = new THREE.Mesh(wallBufferGeo(diorama.buildEndWall(true)), wallMat);
-    canyonGroup.add(westMesh, eastMesh, floorMesh, nearCap, farCap);
-
     rocks = createRockSystem(diorama, wallB, shared, cfg.density);
     scene.add(rocks.group);
 
-    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, shared, cfg.density);
+    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, rocks.sedimentMounds, shared, cfg.density);
     scene.add(foliage.group);
+
+    contactField = buildContactField(diorama.length, rocks.footprints, foliage.footprints);
+    shared.uContactMap.value = contactField.texture;
+    shared.uContactBounds.value.copy(contactField.bounds);
+
+    const westMesh = new THREE.Mesh(wallBufferGeo(diorama.buildWall(-1, res)), wallMat);
+    const eastMesh = new THREE.Mesh(wallBufferGeo(diorama.buildWall(1, res)), wallMat);
+    const floorMesh = new THREE.Mesh(floorBufferGeo(diorama.buildFloor(res, rocks.sedimentMounds)), floorMat);
+    const nearCap = new THREE.Mesh(wallBufferGeo(diorama.buildEndWall(false)), wallMat);
+    const farCap = new THREE.Mesh(wallBufferGeo(diorama.buildEndWall(true)), wallMat);
+    canyonGroup.add(westMesh, eastMesh, floorMesh, nearCap, farCap);
 
     sunbeam = createSunbeamSystem(diorama, shared, cfg.density);
     scene.add(sunbeam.group);
@@ -214,6 +223,7 @@ function init(): void {
     renderer.setPixelRatio(dpr);
     renderer.setSize(w, h);
     pipeline.resize(w, h, dpr);
+    sunbeam?.setPixelRatio(dpr);
   }
   window.addEventListener('resize', onResize);
 
@@ -307,8 +317,9 @@ function init(): void {
     shared.uTime.value = elapsed;
     camCtrl.update(dt);
     sunbeam?.update(elapsed, windLevel, shared.uSunDir.value, shared.uBeamPos.value, shared.uBeamStrength.value);
-    pipeline.updateShadows(scene, shared, diorama.length * 0.5, diorama.centerX(diorama.length * 0.5));
     const overlays = sunbeam ? [sunbeam.group] : [];
+    const shadowExcludes: THREE.Object3D[] = [sky.mesh, water.mesh, ...overlays];
+    pipeline.updateShadows(scene, shared, diorama.length * 0.5, diorama.centerX(diorama.length * 0.5), shadowExcludes);
     pipeline.render(scene, camera, shared, water, diorama.waterY, overlays);
     const streamProx = Math.max(0, Math.min(1, (camera.position.z - 10) / 10));
     audio.update(windLevel, streamProx);

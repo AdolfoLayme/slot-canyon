@@ -86,8 +86,16 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
       uniform vec3 uSkyHorizon;
       uniform float uTime;
       uniform float uWind;
+      uniform sampler2D uContactMap;
+      uniform vec4 uContactBounds;
       varying vec3 vWorld;
       varying float vViewZ;
+
+      vec4 sampleContact(vec2 xz) {
+        vec2 uv = (xz - uContactBounds.xy) * uContactBounds.zw;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return vec4(0.0);
+        return texture(uContactMap, uv);
+      }
 
       float hash21(vec2 p) {
         p = fract(p * vec2(123.34, 456.21));
@@ -106,8 +114,8 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
         );
       }
 
-      // Gentle downstream current riffles + crisp micro-capillary ripples
-      float waveHeight(vec2 p, float lod) {
+      // Gentle downstream current riffles + crisp micro-capillary ripples + rock-wrap wakes
+      float waveHeight(vec2 p, float lod, float rockObs) {
         float t = uTime;
         float flow = 0.55 + uWind * 0.45;
         vec2 q = vec2(p.x * 1.4, p.y * 0.95);
@@ -116,6 +124,10 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
         h += 0.0042 * noise2(q * 4.2 + vec2(t * 0.12, -t * 0.95 * flow));
         h += 0.0019 * noise2(q * 9.8 - vec2(t * 0.25, t * 1.55 * flow)) * lod;
         h += 0.0008 * noise2(q * 21.0 + vec2(-t * 0.3, -t * 2.2 * flow)) * lod * lod;
+        if (rockObs > 0.02) {
+          // Delicate concentric surface-tension ripples where flowing water wraps around boulders
+          h += 0.0028 * rockObs * sin(p.y * 28.0 - t * 4.2 + noise2(p * 6.5) * 4.0) * lod;
+        }
         return h;
       }
 
@@ -130,10 +142,11 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
         float dist = length(cameraPosition - vWorld);
         float lod = 1.0 - smoothstep(4.0, 22.0, dist);
         vec2 p = vWorld.xz;
+        float rockObs = sampleContact(p).a;
         float eps = mix(0.05, 0.009, lod);
-        float h0 = waveHeight(p, lod);
-        float hx = waveHeight(p + vec2(eps, 0.0), lod);
-        float hz = waveHeight(p + vec2(0.0, eps), lod);
+        float h0 = waveHeight(p, lod, rockObs);
+        float hx = waveHeight(p + vec2(eps, 0.0), lod, rockObs);
+        float hz = waveHeight(p + vec2(0.0, eps), lod, rockObs);
         vec3 N = normalize(vec3(-(hx - h0) / eps, 1.0, -(hz - h0) / eps));
 
         vec2 screenUV = gl_FragCoord.xy / uResolution;
@@ -142,7 +155,7 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
         if (thick <= 0.001) discard;
 
         // Screen-space refraction offset scaled by water thickness so shallow edges stay crisp
-        vec2 refractUV = clamp(screenUV + N.xz * vec2(0.038, 0.052) * clamp(thick * 2.2, 0.0, 1.0), vec2(0.002), vec2(0.998));
+        vec2 refractUV = clamp(screenUV + N.xz * vec2(0.036, 0.048) * clamp(thick * 2.2, 0.0, 1.0), vec2(0.002), vec2(0.998));
         vec4 bentUnder = texture(tRefract, refractUV);
         vec3 underCol = baseUnder.rgb;
         if (bentUnder.a > vViewZ + 0.005) {
@@ -151,18 +164,19 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
         }
 
         // Physical Beer-Lambert absorption + travertine/mineral turquoise scatter
-        // Shallow (5-18 cm): crystal clear sand & sharp multicolored cobbles.
-        // Deeper (30-75 cm): luminous emerald-turquoise glow like Zion / Havasu cave streams!
-        vec3 absorb = vec3(2.45, 0.42, 0.34);
-        vec3 scatter = vec3(0.08, 0.62, 0.58);
+        // Shallow (2-20 cm): crystal-clear glass over dark wet sand & nestled cobbles.
+        // Deeper (35-75 cm): luminous emerald-turquoise cave stream glow.
+        vec3 absorb = vec3(2.25, 0.36, 0.30);
+        vec3 scatter = vec3(0.055, 0.52, 0.52);
         vec3 ext = absorb + scatter;
         float cosV = max(dot(V, vec3(0.0, 1.0, 0.0)), 0.12);
         float pathLen = min(thick * mix(1.0, 1.33 * cosV / sqrt(1.0 - (1.0 - cosV * cosV) / 1.77), 0.55), 5.0);
         vec3 T = exp(-ext * pathLen);
 
-        // Illuminated mineral turquoise volume scatter (calibrated for AgX — vivid turquoise, never white!)
-        float grottoLight = 0.55 + 0.55 * smoothstep(14.0, 24.0, vWorld.z);
-        vec3 scatterLight = vec3(0.06, 0.46, 0.48) * grottoLight;
+        // Depth-gated mineral turquoise scatter so ultra-shallow water stays crystal transparent
+        float depthScatter = smoothstep(0.03, 0.26, thick);
+        float grottoLight = 0.52 + 0.52 * smoothstep(14.0, 24.0, vWorld.z);
+        vec3 scatterLight = vec3(0.05, 0.42, 0.45) * grottoLight * (0.28 + 0.72 * depthScatter);
         vec3 refracted = underCol * T + scatterLight * (1.0 - T);
 
         // Planar reflection of glowing sandstone walls & sky slit
@@ -177,9 +191,18 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
 
         float NoV = max(dot(N, V), 0.02);
         float F = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
-        F = clamp(F * 0.82, 0.02, 0.72) * smoothstep(0.0, 0.08, thick);
+        F = clamp(F * 0.64, 0.02, 0.54) * smoothstep(0.0, 0.15, thick);
 
         vec3 col = mix(refracted, reflCol, F);
+
+        // Subtle dark capillary meniscus shadow right where water wraps against boulders & wet shore
+        float thinKiss = (1.0 - smoothstep(0.008, 0.075, thick)) * smoothstep(0.0, 0.015, thick);
+        col *= 1.0 - 0.22 * thinKiss * (0.50 + 0.50 * rockObs);
+
+        // Ultra-delicate animated current sheen around emergent rocks (never chalky foam stripes)
+        float wakeNoise = noise2(p * 18.0 - vec2(0.0, uTime * 2.4));
+        float rockKiss = thinKiss * rockObs * smoothstep(0.58, 0.88, wakeNoise) * lod;
+        col += mix(vec3(0.45, 0.78, 0.80), uSkyHorizon, 0.45) * rockKiss * 0.22;
 
         // Crisp sun sparkle glints on flowing riffles
         vec3 H = normalize(V + uSunDir);
@@ -188,8 +211,8 @@ export function createWaterSystem(diorama: SlotDiorama, shared: CanyonUniforms):
         float sunVis = smoothstep(15.0, 23.0, vWorld.z) * 0.7;
         col += uSunColor * min(spec, 18.0) * 0.16 * uSunStrength * sunVis * smoothstep(0.02, 0.14, thick);
 
-        // Soft foam/meniscus kiss right where water meets sand & rocks
-        float shoreEdge = smoothstep(0.0, 0.025, thick);
+        // Soft feathered transparency kiss right at zero-depth shoreline
+        float shoreEdge = smoothstep(0.0, 0.032, thick);
         gl_FragColor = vec4(col, shoreEdge);
       }
     `,

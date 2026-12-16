@@ -29,6 +29,14 @@ export interface WallMeshData {
   index: Uint32Array;
 }
 
+export interface SedimentMound {
+  x: number;
+  z: number;
+  rx: number;
+  rz: number;
+  height: number;
+}
+
 export interface FloorMeshData {
   columns: number;
   rows: number;
@@ -235,6 +243,25 @@ export class SlotDiorama {
     return Math.max(0, this.waterY - this.floorY(x, z));
   }
 
+  /** Floor elevation including physical sediment banking around boulder mounds. */
+  floorYWithMounds(x: number, z: number, mounds: readonly SedimentMound[]): number {
+    let y = this.floorY(x, z);
+    if (mounds.length === 0) return y;
+    let lift = 0;
+    for (let m = 0; m < mounds.length; m++) {
+      const md = mounds[m];
+      const dx = (x - md.x) / Math.max(md.rx, 0.05);
+      const dzRaw = z - md.z;
+      const dz = dzRaw / Math.max(md.rz * (dzRaw > 0 ? 1.28 : 1.0), 0.05);
+      const d2 = dx * dx + dz * dz;
+      if (d2 > 4.8) continue;
+      const d = Math.sqrt(d2);
+      const fillet = Math.exp(-Math.pow((d - 0.85) / 0.62, 2)) * 0.75 + (1 - smoothstep(0.0, 1.35, d)) * 0.5;
+      lift = Math.max(lift, md.height * fillet);
+    }
+    return y + lift;
+  }
+
   /** Analytic sky opening visibility from (x, y, z) looking upward through the rim crack. */
   skyFactor(x: number, y: number, z: number): number {
     const rimWest = this.wallSample(-1, z, this.height).x;
@@ -347,7 +374,7 @@ export class SlotDiorama {
   }
 
   /** Build high-density floor mesh spanning dry sand, cobble sandbar, and submerged stream bed. */
-  buildFloor(res: DioramaResolution): FloorMeshData {
+  buildFloor(res: DioramaResolution, mounds: readonly SedimentMound[] = []): FloorMeshData {
     const cols = res.along;
     const rows = res.across;
     const count = (cols + 1) * (rows + 1);
@@ -369,7 +396,8 @@ export class SlotDiorama {
       for (let j = 0; j <= rows; j++) {
         const v = (j / rows) * 2 - 1; // -1 west .. +1 east
         const x = cx + v * span;
-        const y = this.floorY(x, z);
+        const y = this.floorYWithMounds(x, z, mounds);
+
         const idx = i * (rows + 1) + j;
 
         position[idx * 3] = x;
@@ -380,8 +408,8 @@ export class SlotDiorama {
         sky[idx] = this.skyFactor(x, y, z);
         // Darken crease right where sand meets the overhanging canyon wall bases
         const wallDist = 1.0 - Math.abs(v);
-        ao[idx] = lerp(0.45, 1.0, smoothstep(0.0, 0.32, wallDist));
-        wet[idx] = clamp(wz * smoothstep(0.28, -0.04, y - this.waterY), 0, 1);
+        ao[idx] = lerp(0.42, 1.0, smoothstep(0.0, 0.34, wallDist));
+        wet[idx] = clamp(wz * smoothstep(0.36, -0.04, y - this.waterY), 0, 1);
       }
     }
 
