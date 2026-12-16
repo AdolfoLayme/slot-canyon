@@ -154,11 +154,13 @@ function pickColor(palette: [number, number, number][], rand: () => number): [nu
   return [clamp(base[0] * jitter, 0.08, 0.72), clamp(base[1] * jitter, 0.08, 0.72), clamp(base[2] * jitter, 0.08, 0.72)];
 }
 
-export interface RockCollider {
-  x: number;
-  z: number;
-  r: number;
-  topY: number;
+export interface RockSurfaceField {
+  /** Exact highest solid rock Y at world (x, z), or -100 if open sand. */
+  rockTopAt(x: number, z: number): number;
+  /** True if 3D point (x, y, z) lies inside or within margin of any solid boulder/cobble. */
+  inStone(x: number, y: number, z: number, margin?: number): boolean;
+  /** Approximate outward horizontal normal pushing away from nearby solid rock. */
+  awayFromStone(x: number, y: number, z: number): [number, number];
 }
 
 export interface RockSystem {
@@ -166,8 +168,8 @@ export interface RockSystem {
   materials: THREE.ShaderMaterial[];
   /** Emergent boulders in the grotto for sheltered moss/fern micro-habitats. */
   emergentBoulders: { x: number; y: number; z: number; r: number }[];
-  /** Collision cylinders for every boulder, slab, medium rock & large cobble so plants never clip inside stones. */
-  colliders: RockCollider[];
+  /** Exact 3D triangle-rasterized rock surface heightfield for zero-clipping dense foliage placement. */
+  surface: RockSurfaceField;
   /** Footprints for the shared 2D contact AO / silt / water-meniscus texture. */
   footprints: RockFootprint[];
   /** Physical sand-banking mounds passed to diorama.buildFloor(). */
@@ -186,7 +188,6 @@ export function createRockSystem(
   const matBoulder = createStoneMaterial(rockTex, shared, false);
   const matGravel = createStoneMaterial(rockTex, shared, true);
   const emergentBoulders: { x: number; y: number; z: number; r: number }[] = [];
-  const colliders: RockCollider[] = [];
   const footprints: RockFootprint[] = [];
   const sedimentMounds: SedimentMound[] = [];
 
@@ -293,7 +294,6 @@ export function createRockSystem(
       floorY: fy,
     });
     const inStream = z > diorama.streamStart - 0.8;
-    colliders.push({ x, z, r: Math.max(sx, sz) * 1.18, topY: y + sy * 0.92 });
     footprints.push({
       x, z,
       rx: sx * 0.85,
@@ -342,7 +342,6 @@ export function createRockSystem(
       floorY: fy + 0.03,
     });
     emergentBoulders.push({ x, y: topY, z, r: Math.max(sx, sz) * 1.12 });
-    colliders.push({ x, z, r: Math.max(sx, sz) * 1.18, topY: y + sy * 0.95 });
     footprints.push({
       x, z,
       rx: sx * 0.86,
@@ -382,7 +381,6 @@ export function createRockSystem(
       floorY: fy + 0.015,
     });
     const topAbove = y + sy * 0.68 - diorama.waterY;
-    colliders.push({ x, z, r: Math.max(sx, sz) * 1.15, topY: y + sy * 0.88 });
     footprints.push({
       x, z,
       rx: sx * 0.85,
@@ -433,7 +431,6 @@ export function createRockSystem(
       floorY: fy,
     });
     if (s > 0.085) {
-      colliders.push({ x, z, r: Math.max(sx, sz) * 1.10, topY: fy + sy * 0.62 });
       footprints.push({
         x, z,
         rx: sx * 0.88,
@@ -498,6 +495,121 @@ export function createRockSystem(
   for (const c of cobbleBuckets) syncFloorY(c);
   syncFloorY(gravelItems);
 
+  // Rasterize actual displaced rock triangles into a high-res 2D top-height grid (4 cm cells)
+  // so every individual plant stem, blade & leaf can query exact 3D rock collision in O(1).
+  const gxMin = -8.0, gxSize = 16.0;
+  const gzMin = -1.0, gzSize = diorama.length + 2.0;
+  const gw = 400, gh = 800; // 4 cm resolution
+  const topGrid = new Float32Array(gw * gh);
+  topGrid.fill(-100);
+
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+  const dummyMat = new THREE.Object3D();
+
+  const rasterizeBatch = (geo: THREE.BufferGeometry, items: InstanceSpec[], minSize: number) => {
+    const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+    const idx = geo.getIndex();
+    const triCount = idx ? idx.count / 3 : pos.count / 3;
+    const cellX = gxSize / gw;
+    const cellZ = gzSize / gh;
+
+    for (let k = 0; k < items.length; k++) {
+      const it = items[k];
+      if (Math.max(it.sx, it.sy, it.sz) < minSize) continue;
+      dummyMat.position.set(it.x, it.y, it.z);
+      dummyMat.rotation.set(it.rx, it.ry, it.rz);
+      dummyMat.scale.set(it.sx, it.sy, it.sz);
+      dummyMat.updateMatrix();
+      const mat = dummyMat.matrix;
+
+      for (let t = 0; t < triCount; t++) {
+        const i0 = idx ? idx.getX(t * 3) : t * 3;
+        const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+        const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+        vA.fromBufferAttribute(pos, i0).applyMatrix4(mat);
+        vB.fromBufferAttribute(pos, i1).applyMatrix4(mat);
+        vC.fromBufferAttribute(pos, i2).applyMatrix4(mat);
+
+        const minX = Math.min(vA.x, vB.x, vC.x) - 0.025;
+        const maxX = Math.max(vA.x, vB.x, vC.x) + 0.025;
+        const minZ = Math.min(vA.z, vB.z, vC.z) - 0.025;
+        const maxZ = Math.max(vA.z, vB.z, vC.z) + 0.025;
+        const maxY = Math.max(vA.y, vB.y, vC.y);
+
+        const ix0 = Math.max(0, Math.floor((minX - gxMin) / cellX));
+        const ix1 = Math.min(gw - 1, Math.ceil((maxX - gxMin) / cellX));
+        const iz0 = Math.max(0, Math.floor((minZ - gzMin) / cellZ));
+        const iz1 = Math.min(gh - 1, Math.ceil((maxZ - gzMin) / cellZ));
+
+        const denom = (vB.z - vC.z) * (vA.x - vC.x) + (vC.x - vB.x) * (vA.z - vC.z);
+        const invD = Math.abs(denom) > 1e-7 ? 1 / denom : 0;
+
+        for (let iz = iz0; iz <= iz1; iz++) {
+          const wz = gzMin + (iz + 0.5) * cellZ;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const wx = gxMin + (ix + 0.5) * cellX;
+            let py = maxY;
+            if (invD !== 0) {
+              const w0 = ((vB.z - vC.z) * (wx - vC.x) + (vC.x - vB.x) * (wz - vC.z)) * invD;
+              const w1 = ((vC.z - vA.z) * (wx - vC.x) + (vA.x - vC.x) * (wz - vC.z)) * invD;
+              const w2 = 1 - w0 - w1;
+              if (w0 < -0.18 || w1 < -0.18 || w2 < -0.18) continue;
+              const cw0 = clamp(w0, 0, 1), cw1 = clamp(w1, 0, 1), cw2 = clamp(w2, 0, 1);
+              const s = cw0 + cw1 + cw2 || 1;
+              py = (vA.y * cw0 + vB.y * cw1 + vC.y * cw2) / s;
+            }
+            const gIdx = iz * gw + ix;
+            if (py > topGrid[gIdx]) topGrid[gIdx] = py;
+          }
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < boulderGeos.length; i++) rasterizeBatch(boulderGeos[i], boulderBuckets[i], 0.05);
+  for (let i = 0; i < cobbleGeos.length; i++) rasterizeBatch(cobbleGeos[i], cobbleBuckets[i], 0.055);
+
+  const sampleGrid = (x: number, z: number): number => {
+    const fx = ((x - gxMin) / gxSize) * gw - 0.5;
+    const fz = ((z - gzMin) / gzSize) * gh - 0.5;
+    const ix = clamp(Math.round(fx), 0, gw - 1);
+    const iz = clamp(Math.round(fz), 0, gh - 1);
+    return topGrid[iz * gw + ix];
+  };
+
+  const surface: RockSurfaceField = {
+    rockTopAt(x, z) {
+      return sampleGrid(x, z);
+    },
+    inStone(x, y, z, margin = 0.015) {
+      // Check center + 4-neighbor small cross (conservative 3.5 cm horizontal safety envelope)
+      const h = margin * 1.4;
+      const t0 = sampleGrid(x, z);
+      if (t0 > y - margin) return true;
+      if (sampleGrid(x + h, z) > y - margin) return true;
+      if (sampleGrid(x - h, z) > y - margin) return true;
+      if (sampleGrid(x, z + h) > y - margin) return true;
+      if (sampleGrid(x, z - h) > y - margin) return true;
+      return false;
+    },
+    awayFromStone(x, y, z) {
+      let ax = 0, az = 0;
+      const step = 0.08;
+      for (let a = 0; a < 8; a++) {
+        const ang = (a / 8) * Math.PI * 2;
+        const dx = Math.cos(ang), dz = Math.sin(ang);
+        if (sampleGrid(x + dx * step, z + dz * step) > y - 0.02) {
+          ax -= dx;
+          az -= dz;
+        }
+      }
+      const len = Math.hypot(ax, az);
+      return len > 1e-4 ? [ax / len, az / len] : [0, 0];
+    },
+  };
+
   const meshes: THREE.InstancedMesh[] = [];
   for (let i = 0; i < boulderGeos.length; i++) {
     if (boulderBuckets[i].length) {
@@ -523,7 +635,7 @@ export function createRockSystem(
     group,
     materials: [matBoulder, matGravel],
     emergentBoulders,
-    colliders,
+    surface,
     footprints,
     sedimentMounds,
     dispose() {

@@ -145,7 +145,7 @@ function init(): void {
     rocks = createRockSystem(diorama, wallB, shared, cfg.density);
     scene.add(rocks.group);
 
-    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, rocks.colliders, rocks.sedimentMounds, shared, cfg.density);
+    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, rocks.surface, rocks.sedimentMounds, shared, cfg.density);
     scene.add(foliage.group);
 
     contactField = buildContactField(diorama.length, rocks.footprints, foliage.footprints);
@@ -318,7 +318,7 @@ function init(): void {
     camCtrl.update(dt);
     sunbeam?.update(elapsed, windLevel, shared.uSunDir.value, shared.uBeamPos.value, shared.uBeamStrength.value);
     const overlays = sunbeam ? [sunbeam.group] : [];
-    const shadowExcludes: THREE.Object3D[] = [sky.mesh, water.mesh, ...overlays];
+    const shadowExcludes: THREE.Object3D[] = [sky.mesh, water.mesh, ...overlays, ...(foliage ? foliage.shadowExcludes : [])];
     pipeline.updateShadows(scene, shared, diorama.length * 0.5, diorama.centerX(diorama.length * 0.5), shadowExcludes);
     pipeline.render(scene, camera, shared, water, diorama.waterY, overlays);
     const streamProx = Math.max(0, Math.min(1, (camera.position.z - 10) / 10));
