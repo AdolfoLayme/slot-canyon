@@ -130,9 +130,21 @@ vec4 sampleContact(vec2 xz) {
   return texture(uContactMap, uv);
 }
 
-// True PCSS (Percentage-Closer Soft Shadows) with Interleaved Gradient Noise Vogel disk:
-// close occluders (cobbles/boulders) cast crisp contact shadows while the 15 m canyon rim
-// overhead casts a wide, photographic, distance-feathered penumbra.
+// Bilinearly filtered 2x2 shadow depth comparison for silky, grain-free PCF taps
+float shadowCompareBilinear(vec2 uv, float cur) {
+  vec2 texSize = 1.0 / uSunTexel;
+  vec2 st = uv * texSize - 0.5;
+  vec2 f = fract(st);
+  vec2 base = (floor(st) + 0.5) * uSunTexel;
+  float s00 = cur <= texture(uSunDepth, base).r ? 1.0 : 0.0;
+  float s10 = cur <= texture(uSunDepth, base + vec2(uSunTexel.x, 0.0)).r ? 1.0 : 0.0;
+  float s01 = cur <= texture(uSunDepth, base + vec2(0.0, uSunTexel.y)).r ? 1.0 : 0.0;
+  float s11 = cur <= texture(uSunDepth, base + uSunTexel).r ? 1.0 : 0.0;
+  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+// Smooth PCSS (Percentage-Closer Soft Shadows) with bilinearly filtered 16-tap Vogel disk:
+// zero halftone checkerboard grain, crisp contact shadows on stones, soft penumbra from the 15 m rim.
 float sampleSunShadow(vec3 worldPos, vec3 Ng, float NoL) {
   float slopeBias = uSunBias + (1.0 - clamp(NoL, 0.0, 1.0)) * 0.0011;
   vec4 sc = uSunMatrix * vec4(worldPos + Ng * 0.032 + uSunDir * 0.025, 1.0);
@@ -142,22 +154,17 @@ float sampleSunShadow(vec3 worldPos, vec3 Ng, float NoL) {
   }
   float cur = proj.z - slopeBias;
 
-  // Per-pixel Interleaved Gradient Noise angle to eliminate regular banding
-  float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
-  float ca = cos(ang), sa = sin(ang);
-  mat2 rot = mat2(ca, -sa, sa, ca);
-
-  // 1) Blocker search (8 taps across a wide search footprint to measure rim/rock distance)
+  // 1) Blocker search (8 taps across search footprint to estimate rim/rock distance)
   const vec2 searchDisk[8] = vec2[8](
     vec2(-0.24,  0.18), vec2( 0.41, -0.15), vec2(-0.18, -0.52), vec2( 0.58,  0.34),
     vec2(-0.72,  0.22), vec2( 0.16,  0.80), vec2( 0.78, -0.48), vec2(-0.56, -0.76)
   );
-  vec2 searchRad = uSunTexel * 16.0;
+  vec2 searchRad = uSunTexel * 11.0;
   float blockerSum = 0.0;
   float blockers = 0.0;
   for (int i = 0; i < 8; i++) {
-    vec2 off = rot * searchDisk[i] * searchRad;
-    float d = texture(uSunDepth, clamp(proj.xy + off, vec2(0.002), vec2(0.998))).r;
+    vec2 uvS = clamp(proj.xy + searchDisk[i] * searchRad, vec2(0.002), vec2(0.998));
+    float d = texture(uSunDepth, uvS).r;
     if (d < cur) {
       blockerSum += d;
       blockers += 1.0;
@@ -165,13 +172,13 @@ float sampleSunShadow(vec3 worldPos, vec3 Ng, float NoL) {
   }
   if (blockers < 0.5) return 1.0;
 
-  // Orthographic linear depth delta -> physical blocker distance -> soft penumbra radius
+  // Orthographic linear depth delta -> physical blocker distance -> clean soft penumbra radius
   float avgBlocker = blockerSum / blockers;
-  float blockerDist = clamp(cur - avgBlocker, 0.0, 0.42);
-  float penumbraTexels = clamp(1.8 + blockerDist * 74.0, 1.8, 22.0);
+  float blockerDist = clamp(cur - avgBlocker, 0.0, 0.36);
+  float penumbraTexels = clamp(1.3 + blockerDist * 32.0, 1.3, 10.5);
   vec2 spread = uSunTexel * penumbraTexels;
 
-  // 2) 16-tap rotated Vogel-disk PCF for creamy, artifact-free soft penumbra
+  // 2) 16-tap Vogel disk with bilinear 2x2 shadow comparison (64 effective sub-texel taps, zero stipple!)
   const vec2 pcfDisk[16] = vec2[16](
     vec2( 0.177,  0.000), vec2(-0.226,  0.207), vec2( 0.034, -0.394), vec2( 0.324,  0.345),
     vec2(-0.528, -0.059), vec2( 0.427, -0.415), vec2(-0.072,  0.652), vec2(-0.461, -0.542),
@@ -180,9 +187,8 @@ float sampleSunShadow(vec3 worldPos, vec3 Ng, float NoL) {
   );
   float sum = 0.0;
   for (int i = 0; i < 16; i++) {
-    vec2 off = rot * pcfDisk[i] * spread;
-    float d = texture(uSunDepth, clamp(proj.xy + off, vec2(0.002), vec2(0.998))).r;
-    sum += cur <= d ? 1.0 : 0.0;
+    vec2 uvP = clamp(proj.xy + pcfDisk[i] * spread, vec2(0.002), vec2(0.998));
+    sum += shadowCompareBilinear(uvP, cur);
   }
   return sum / 16.0;
 }
@@ -521,12 +527,12 @@ export function createFloorMaterial(sand: PbrSet, shared: CanyonUniforms): THREE
         float scanLum = dot(mix(s1, s2, 0.45), vec3(0.299, 0.587, 0.114));
         vec3 albedo = drySandCol * clamp(scanLum / 0.45, 0.66, 1.26);
 
-        // Multi-scale granular quartz & micro-pebble grit (sharper up close, denser near stone junctions)
-        float grainFine = hash31(floor(vec3(p.x * 280.0, 1.0, p.z * 280.0)));
-        float grainCoarse = vnoise3(vec3(p.x * 58.0, 2.3, p.z * 58.0));
-        float pebbleSpeck = smoothstep(0.64, 0.90, vnoise3(vec3(p.x * 36.0, 5.7, p.z * 36.0)));
-        float distFade = 1.0 - smoothstep(1.8, 9.0, dist);
-        albedo *= 1.0 + ((grainFine - 0.5) * 0.28 + (grainCoarse - 0.5) * 0.22) * distFade;
+        // Smooth continuous multi-scale quartz & mineral grit (zero blocky floor() squares at close range!)
+        float grainFine = vnoise3(vec3(p.x * 165.0, 1.0, p.z * 165.0));
+        float grainCoarse = vnoise3(vec3(p.x * 54.0, 2.3, p.z * 54.0));
+        float pebbleSpeck = smoothstep(0.64, 0.90, vnoise3(vec3(p.x * 34.0, 5.7, p.z * 34.0)));
+        float distFade = 1.0 - smoothstep(1.2, 6.5, dist);
+        albedo *= 1.0 + ((grainFine - 0.5) * 0.18 + (grainCoarse - 0.5) * 0.16) * distFade;
         // Darker gritty mineral silt & coarse quartz pebbles accumulate tightly around boulder seams
         vec3 siltCol = mix(vec3(0.20, 0.14, 0.10), vec3(0.30, 0.24, 0.18), pebbleSpeck);
         albedo = mix(albedo, siltCol, clamp(siltBank * (0.50 + 0.36 * pebbleSpeck), 0.0, 0.80));
@@ -562,10 +568,10 @@ export function createFloorMaterial(sand: PbrSet, shared: CanyonUniforms): THREE
 
         vec3 n1 = texture(tSandNor, uv1).xyz * 2.0 - 1.0;
         vec3 n2 = texture(tSandNor, uv2).xyz * 2.0 - 1.0;
-        float gritAmp = 0.44 + 0.42 * siltBank + 0.38 * humusMask;
+        float gritAmp = 0.22 + 0.24 * siltBank + 0.22 * humusMask;
         vec2 gGrad = vec2(
-          hash31(floor(vec3(p.x * 260.0 + 1.0, 3.0, p.z * 260.0))) - grainFine,
-          hash31(floor(vec3(p.x * 260.0, 3.0, p.z * 260.0 + 1.0))) - grainFine
+          vnoise3(vec3(p.x * 165.0 + 0.45, 3.0, p.z * 165.0)) - grainFine,
+          vnoise3(vec3(p.x * 165.0, 3.0, p.z * 165.0 + 0.45)) - grainFine
         ) * gritAmp * distFade;
         // Saturated water film smooths powdery micro-grains so the wet rim gleams realistically
         float filmSmooth = 1.0 - 0.52 * meniscusEdge * (1.0 - humusMask);
@@ -594,12 +600,14 @@ export function createFloorMaterial(sand: PbrSet, shared: CanyonUniforms): THREE
         float beamSpot = exp(-beamR * beamR * 2.4) * uBeamStrength * (1.0 - grotto);
         col += albedo * vec3(1.15, 0.72, 0.32) * beamSpot * (1.0 - shadow * 0.55) * (0.65 + 0.35 * max(dot(N, uSunDir), 0.0));
 
-        // Micro-quartz sand sparkles on dry sunlit grains
+        // Subtle organic quartz micro-shimmer strictly on directly sunlit dry sand (zero blocky dots in shadow!)
         vec3 V = normalize(cameraPosition - p);
         vec3 H = normalize(V + uSunDir);
-        float glintCell = hash31(floor(vec3(p.x * 220.0, 7.0, p.z * 220.0)));
-        float glint = step(0.964, glintCell) * pow(max(dot(N, H), 0.0), 28.0) * distFade;
-        col += uSunColor * glint * (0.14 + (shadow + beamSpot) * 1.35) * (1.0 - totalWetColor * 0.88) * (1.0 - humusMask);
+        float glintMask = smoothstep(0.76, 0.94, vnoise3(vec3(p.x * 180.0, 7.3, p.z * 180.0)))
+                        * smoothstep(0.68, 0.90, vnoise3(vec3(p.x * 310.0 + 4.1, 2.1, p.z * 310.0)));
+        float glint = glintMask * pow(max(dot(N, H), 0.0), 32.0) * distFade;
+        float sunLit = max(shadow, beamSpot * 0.85);
+        col += uSunColor * glint * sunLit * 1.45 * (1.0 - totalWetColor * 0.90) * (1.0 - humusMask);
 
         // Animated golden-turquoise underwater caustics on the dark wet riverbed
         if (sub > 0.01) {

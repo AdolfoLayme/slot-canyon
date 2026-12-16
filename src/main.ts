@@ -145,7 +145,7 @@ function init(): void {
     rocks = createRockSystem(diorama, wallB, shared, cfg.density);
     scene.add(rocks.group);
 
-    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, rocks.sedimentMounds, shared, cfg.density);
+    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, rocks.colliders, rocks.sedimentMounds, shared, cfg.density);
     scene.add(foliage.group);
 
     contactField = buildContactField(diorama.length, rocks.footprints, foliage.footprints);

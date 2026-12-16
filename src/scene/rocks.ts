@@ -154,11 +154,20 @@ function pickColor(palette: [number, number, number][], rand: () => number): [nu
   return [clamp(base[0] * jitter, 0.08, 0.72), clamp(base[1] * jitter, 0.08, 0.72), clamp(base[2] * jitter, 0.08, 0.72)];
 }
 
+export interface RockCollider {
+  x: number;
+  z: number;
+  r: number;
+  topY: number;
+}
+
 export interface RockSystem {
   group: THREE.Group;
   materials: THREE.ShaderMaterial[];
   /** Emergent boulders in the grotto for sheltered moss/fern micro-habitats. */
   emergentBoulders: { x: number; y: number; z: number; r: number }[];
+  /** Collision cylinders for every boulder, slab, medium rock & large cobble so plants never clip inside stones. */
+  colliders: RockCollider[];
   /** Footprints for the shared 2D contact AO / silt / water-meniscus texture. */
   footprints: RockFootprint[];
   /** Physical sand-banking mounds passed to diorama.buildFloor(). */
@@ -177,6 +186,7 @@ export function createRockSystem(
   const matBoulder = createStoneMaterial(rockTex, shared, false);
   const matGravel = createStoneMaterial(rockTex, shared, true);
   const emergentBoulders: { x: number; y: number; z: number; r: number }[] = [];
+  const colliders: RockCollider[] = [];
   const footprints: RockFootprint[] = [];
   const sedimentMounds: SedimentMound[] = [];
 
@@ -283,6 +293,7 @@ export function createRockSystem(
       floorY: fy,
     });
     const inStream = z > diorama.streamStart - 0.8;
+    colliders.push({ x, z, r: Math.max(sx, sz) * 1.18, topY: y + sy * 0.92 });
     footprints.push({
       x, z,
       rx: sx * 0.85,
@@ -330,7 +341,8 @@ export function createRockSystem(
       sky: diorama.skyFactor(x, topY, z),
       floorY: fy + 0.03,
     });
-    emergentBoulders.push({ x, y: topY, z, r: Math.max(sx, sz) * 0.85 });
+    emergentBoulders.push({ x, y: topY, z, r: Math.max(sx, sz) * 1.12 });
+    colliders.push({ x, z, r: Math.max(sx, sz) * 1.18, topY: y + sy * 0.95 });
     footprints.push({
       x, z,
       rx: sx * 0.86,
@@ -370,6 +382,7 @@ export function createRockSystem(
       floorY: fy + 0.015,
     });
     const topAbove = y + sy * 0.68 - diorama.waterY;
+    colliders.push({ x, z, r: Math.max(sx, sz) * 1.15, topY: y + sy * 0.88 });
     footprints.push({
       x, z,
       rx: sx * 0.85,
@@ -420,6 +433,7 @@ export function createRockSystem(
       floorY: fy,
     });
     if (s > 0.085) {
+      colliders.push({ x, z, r: Math.max(sx, sz) * 1.10, topY: fy + sy * 0.62 });
       footprints.push({
         x, z,
         rx: sx * 0.88,
@@ -509,6 +523,7 @@ export function createRockSystem(
     group,
     materials: [matBoulder, matGravel],
     emergentBoulders,
+    colliders,
     footprints,
     sedimentMounds,
     dispose() {

@@ -66,11 +66,11 @@ export class RenderPipeline {
     this.shadowMat = new THREE.MeshDepthMaterial();
     this.shadowMat.side = THREE.DoubleSide;
 
-    // 2-4) Color / HDR / Bloom targets
+    // 2-4) Color / HDR / Bloom targets (4x hardware MSAA on main HDR target for crisp foliage & rock edges)
     const halfFloat = THREE.HalfFloatType;
     this.reflectRT = new THREE.WebGLRenderTarget(512, 512, { type: halfFloat });
     this.refractRT = new THREE.WebGLRenderTarget(512, 512, { type: halfFloat });
-    this.hdrRT = new THREE.WebGLRenderTarget(512, 512, { type: halfFloat });
+    this.hdrRT = new THREE.WebGLRenderTarget(512, 512, { type: halfFloat, samples: 4 });
     this.bloomA = new THREE.WebGLRenderTarget(256, 256, { type: halfFloat });
     this.bloomB = new THREE.WebGLRenderTarget(256, 256, { type: halfFloat });
 
@@ -123,6 +123,7 @@ export class RenderPipeline {
         uExposure: { value: 0.88 },
         uToneMode: { value: 0 }, // 0 = AgX, 1 = ACES
         uTime: { value: 0 },
+        uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 800) },
       },
       fragmentShader: /* glsl */ `
         uniform sampler2D tHdr;
@@ -131,6 +132,7 @@ export class RenderPipeline {
         uniform float uExposure;
         uniform float uToneMode;
         uniform float uTime;
+        uniform vec2 uTexel;
         varying vec2 vUv;
 
         // Clean AgX tone curve (Troy Sobotka / Blender AgX approximation)
@@ -171,23 +173,35 @@ export class RenderPipeline {
           return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
         }
 
-        float grain(vec2 uv, float t) {
-          return fract(sin(dot(uv * 1000.0 + fract(t * 7.13) * 100.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+        vec3 tonemap(vec3 hdr) {
+          vec3 x = hdr * uExposure;
+          return uToneMode < 0.5 ? toneAgX(x) : toneACES(x);
         }
 
         void main() {
-          vec3 hdr = texture(tHdr, vUv).rgb + texture(tBloom, vUv).rgb * uBloomStrength;
-          hdr *= uExposure;
-          vec3 mapped = uToneMode < 0.5 ? toneAgX(hdr) : toneACES(hdr);
+          vec3 bloom = texture(tBloom, vUv).rgb * uBloomStrength;
+          vec3 c = tonemap(texture(tHdr, vUv).rgb + bloom);
 
-          // Gentle photographic lens vignette + fine organic film grain
+          // Subtle contrast-adaptive sharpening (CAS) for crisp rock & botanical clarity without ringing
+          vec3 n = tonemap(texture(tHdr, vUv + vec2(0.0, uTexel.y)).rgb + bloom);
+          vec3 s = tonemap(texture(tHdr, vUv - vec2(0.0, uTexel.y)).rgb + bloom);
+          vec3 e = tonemap(texture(tHdr, vUv + vec2(uTexel.x, 0.0)).rgb + bloom);
+          vec3 w = tonemap(texture(tHdr, vUv - vec2(uTexel.x, 0.0)).rgb + bloom);
+          vec3 mn = min(c, min(min(n, s), min(e, w)));
+          vec3 mx = max(c, max(max(n, s), max(e, w)));
+          vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+          vec3 sharpW = sqrt(amp) * -0.14;
+          vec3 mapped = clamp((c + (n + s + e + w) * sharpW) / (1.0 + 4.0 * sharpW), 0.0, 1.0);
+
+          // Gentle photographic lens vignette
           vec2 d = vUv - 0.5;
-          float vig = 1.0 - dot(d, d) * 0.42;
-          mapped *= clamp(vig, 0.72, 1.0);
-          mapped += grain(vUv, uTime) * 0.011;
+          float vig = 1.0 - dot(d, d) * 0.36;
+          mapped *= clamp(vig, 0.76, 1.0);
 
-          // sRGB encoding
+          // sRGB encoding + sub-LSB blue-like triangular dither strictly post-gamma (zero visible grain!)
           mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+          float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+          mapped = clamp(mapped + dither / 255.0, 0.0, 1.0);
           gl_FragColor = vec4(mapped, 1.0);
         }
       `,
@@ -215,6 +229,7 @@ export class RenderPipeline {
     this.height = Math.max(1, Math.floor(height * dpr));
     this.hdrRT.setSize(this.width, this.height);
     this.refractRT.setSize(this.width, this.height);
+    this.compositeMat.uniforms.uTexel.value.set(1 / this.width, 1 / this.height);
     const rw = Math.max(256, Math.floor(this.width * 0.5));
     const rh = Math.max(256, Math.floor(this.height * 0.5));
     this.reflectRT.setSize(rw, rh);
