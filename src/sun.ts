@@ -1,58 +1,92 @@
-// Sun position and colour for northern Arizona around the summer solstice,
-// the season when beams reach the slot floor.
-
-export const LATITUDE = 36.86; // degrees north
-export const DECLINATION = 21.5; // mid June / late July
+// Physical sun elevation, color temperature, sky colors, and Antelope bounce light
+// driven by a continuous time-of-day parameter t in [0, 1] (08:00 -> 17:30).
+import { clamp, lerp, smoothstep } from './canyon/noise';
 
 export interface SunState {
-  hour: number; // local solar time
-  elevation: number; // radians above horizon
-  azimuth: number; // radians clockwise from north
-  /** Unit vector pointing towards the sun (+x east, +y up, +z south). */
-  direction: [number, number, number];
-  /** Linear RGB of direct sunlight after the atmosphere, peak ~1. */
-  color: [number, number, number];
-  /** Direct illuminance scale, 0 at the horizon. */
-  intensity: number;
+  hour: number;
+  label: string;
+  clock: string;
+  dir: [number, number, number];
+  sunColor: [number, number, number];
+  sunStrength: number;
+  skyZenith: [number, number, number];
+  skyHorizon: [number, number, number];
+  bounceColor: [number, number, number];
+  shadowTint: [number, number, number];
+  beamStrength: number;
 }
 
-const DEG = Math.PI / 180;
+export function evaluateSun(tRaw: number): SunState {
+  const t = clamp(tRaw, 0, 1);
+  const hour = lerp(8.2, 17.4, t);
+  const hh = Math.floor(hour);
+  const mm = Math.floor((hour - hh) * 60);
+  const clock = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 
-/** Slider value 0..1 → local solar hour from early morning to dusk. */
-export function hourFromSlider(t: number): number {
-  return 6.6 + Math.min(1, Math.max(0, t)) * (18.6 - 6.6);
-}
+  // Sun sweeps across the narrow sky crack: highest & straightest around t = 0.48 (~12:35)
+  const noonDist = Math.abs(t - 0.48) / 0.48;
+  const noonness = clamp(1 - noonDist, 0, 1);
+  const elevDeg = lerp(34, 81, Math.pow(noonness, 0.72));
+  const elev = (elevDeg * Math.PI) / 180;
+  // Slight east-to-west angle across the slot so beams visibly sweep across the sand & ledges
+  const azim = lerp(-0.55, 0.58, t);
+  const cosE = Math.cos(elev);
+  const dx = Math.sin(azim) * cosE * 0.75;
+  const dy = Math.sin(elev);
+  const dz = -Math.cos(azim) * cosE * 0.55;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const dir: [number, number, number] = [dx / len, dy / len, dz / len];
 
-export function sunAt(hour: number, latitude = LATITUDE, declination = DECLINATION): SunState {
-  const lat = latitude * DEG, dec = declination * DEG;
-  const h = (hour - 12) * 15 * DEG; // hour angle
-  const sinEl = Math.sin(lat) * Math.sin(dec) + Math.cos(lat) * Math.cos(dec) * Math.cos(h);
-  const elevation = Math.asin(sinEl);
-  const cosAz = (Math.sin(dec) - Math.sin(elevation) * Math.sin(lat)) / (Math.cos(elevation) * Math.cos(lat));
-  let azimuth = Math.acos(Math.max(-1, Math.min(1, cosAz)));
-  if (h > 0) azimuth = Math.PI * 2 - azimuth;
-  const ce = Math.cos(elevation);
-  const direction: [number, number, number] = [Math.sin(azimuth) * ce, Math.sin(elevation), -Math.cos(azimuth) * ce];
-  // Kasten–Young air mass and a simple Rayleigh + aerosol optical depth.
-  const elDeg = Math.max(elevation / DEG, -1);
-  const airMass = 1 / (Math.sin(Math.max(elevation, -0.01) + 1e-4) + 0.50572 * Math.pow(elDeg + 6.07995, -1.6364));
-  const tau = [0.08, 0.12, 0.24]; // red, green, blue extinction at zenith (dry, dusty desert air)
-  const color = tau.map(k => Math.exp(-k * airMass)) as [number, number, number];
-  const peak = Math.max(...color);
-  const norm = color.map(c => c / peak) as [number, number, number];
-  const intensity = Math.max(0, Math.min(1, elevation / (4 * DEG))) * peak;
-  return { hour, elevation, azimuth, direction, color: norm, intensity };
-}
+  // Warmth rises in morning/late afternoon; crisp golden-white at midday
+  const warm = 1 - smoothstep(0.15, 0.85, noonness);
+  const sunColor: [number, number, number] = [
+    1.0,
+    lerp(0.91, 0.72, warm),
+    lerp(0.78, 0.48, warm),
+  ];
+  const sunStrength = lerp(2.2, 3.5, noonness);
 
-export function formatHour(hour: number): string {
-  const h = Math.floor(hour), m = Math.round((hour - h) * 60);
-  const hh = m === 60 ? h + 1 : h, mm = m === 60 ? 0 : m;
-  return `${hh}:${String(mm).padStart(2, '0')}`;
-}
+  // Clean Arizona desert blue sky at noon -> softer amber-cobalt at golden hours
+  const skyZenith: [number, number, number] = [
+    lerp(0.16, 0.28, warm),
+    lerp(0.42, 0.38, warm),
+    lerp(0.86, 0.68, warm),
+  ];
+  const skyHorizon: [number, number, number] = [
+    lerp(0.66, 0.92, warm),
+    lerp(0.82, 0.68, warm),
+    lerp(0.95, 0.56, warm),
+  ];
 
-export function phaseName(hour: number): string {
-  if (hour < 9.5) return 'Morning';
-  if (hour < 14.5) return 'Midday';
-  if (hour < 17) return 'Afternoon';
-  return 'Dusk';
+  // Antelope sandstone radiosity bounce: vivid golden-orange at midday, deeper copper-ember at dusk
+  const bounceColor: [number, number, number] = [
+    lerp(0.98, 0.82, warm),
+    lerp(0.42, 0.25, warm),
+    lerp(0.14, 0.09, warm),
+  ];
+  const shadowTint: [number, number, number] = [
+    lerp(0.16, 0.14, warm),
+    lerp(0.10, 0.08, warm),
+    lerp(0.19, 0.18, warm),
+  ];
+
+  // Midday sunbeam peaks cleanly between ~10:30 and ~14:30 when rays clear the narrow rim notch
+  const beamStrength = clamp(smoothstep(0.18, 0.68, noonness) * 0.88 + 0.12, 0.12, 1.0);
+
+  const label =
+    t < 0.26 ? 'Mañana' : t < 0.66 ? 'Mediodía' : 'Atardecer';
+
+  return {
+    hour,
+    label,
+    clock,
+    dir,
+    sunColor,
+    sunStrength,
+    skyZenith,
+    skyHorizon,
+    bounceColor,
+    shadowTint,
+    beamStrength,
+  };
 }

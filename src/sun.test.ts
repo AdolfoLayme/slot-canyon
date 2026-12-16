@@ -1,34 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { formatHour, hourFromSlider, sunAt } from './sun';
+import { evaluateSun } from './sun';
 
-const deg = (r: number) => (r * 180) / Math.PI;
+describe('evaluateSun', () => {
+  it('reaches highest elevation and strongest beam near midday', () => {
+    const morning = evaluateSun(0.1);
+    const noon = evaluateSun(0.48);
+    const dusk = evaluateSun(0.92);
+    expect(noon.dir[1]).toBeGreaterThan(morning.dir[1]);
+    expect(noon.dir[1]).toBeGreaterThan(dusk.dir[1]);
+    expect(noon.beamStrength).toBeGreaterThan(morning.beamStrength);
+    expect(noon.beamStrength).toBeGreaterThan(dusk.beamStrength);
+  });
 
-describe('sun model', () => {
-  it('peaks high in the south at solar noon', () => {
-    const noon = sunAt(12);
-    expect(deg(noon.elevation)).toBeGreaterThan(70);
-    expect(deg(noon.elevation)).toBeLessThan(80);
-    expect(Math.abs(deg(noon.azimuth) - 180)).toBeLessThan(1);
-    expect(noon.direction[2]).toBeGreaterThan(0); // south is +z
-  });
-  it('rises in the east and sets in the west', () => {
-    const am = sunAt(7.5), pm = sunAt(16.5);
-    expect(am.direction[0]).toBeGreaterThan(0.5);
-    expect(pm.direction[0]).toBeLessThan(-0.5);
-    expect(am.elevation).toBeGreaterThan(0);
-    expect(Math.abs(am.elevation - pm.elevation)).toBeLessThan(0.01);
-  });
-  it('reddens and dims towards the horizon', () => {
-    const noon = sunAt(12), dusk = sunAt(18.7);
-    const warm = (c: number[]) => c[2] / c[0];
-    expect(warm(dusk.color)).toBeLessThan(warm(noon.color) * 0.7);
-    expect(dusk.intensity).toBeLessThan(noon.intensity);
-    expect(Math.hypot(...noon.direction)).toBeCloseTo(1, 6);
-  });
-  it('maps the slider from morning to dusk and formats times', () => {
-    expect(hourFromSlider(0)).toBeLessThan(7);
-    expect(hourFromSlider(1)).toBeGreaterThan(18.5);
-    expect(formatHour(12.5)).toBe('12:30');
-    expect(formatHour(6.999)).toBe('7:00');
+  it('produces unit direction vectors across the day', () => {
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const s = evaluateSun(t);
+      const len = Math.hypot(...s.dir);
+      expect(len).toBeCloseTo(1, 4);
+    }
   });
 });

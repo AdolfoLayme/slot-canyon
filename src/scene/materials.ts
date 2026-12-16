@@ -1,425 +1,613 @@
+// Physically-inspired PBR shaders for sculpted Navajo sandstone walls,
+// granular quartz sand, fractured river cobbles, and dynamic multi-bounce canyon light.
 import * as THREE from 'three';
-import { NOISE_GLSL, SLOT_GLSL, SUN_SHADOW_GLSL, TRIPLANAR_GLSL } from './glsl';
-import { DECODE_GLSL } from '../light/bakeFormat';
-import { SKY_GLSL, STRATA_GLSL } from '../light/model';
-import type { PbrSet } from './textures';
-import type { BakeSurface } from '../light/bake';
 import { CAUSTIC_GLSL } from './caustics';
+import type { PbrSet } from './textures';
 
-export interface SharedUniforms {
+export interface CanyonUniforms {
+  uTime: { value: number };
+  uWind: { value: number };
+  uSunDir: { value: THREE.Vector3 };
+  uSunColor: { value: THREE.Color };
+  uSunStrength: { value: number };
+  uSkyZenith: { value: THREE.Color };
+  uSkyHorizon: { value: THREE.Color };
+  uBounceColor: { value: THREE.Color };
+  uShadowTint: { value: THREE.Color };
+  uBeamPos: { value: THREE.Vector3 };
+  uBeamStrength: { value: number };
+  uWaterY: { value: number };
+  uStreamStart: { value: number };
   uSunDepth: { value: THREE.Texture | null };
   uSunMatrix: { value: THREE.Matrix4 };
   uSunTexel: { value: THREE.Vector2 };
   uSunBias: { value: number };
-  uSunWorldTexel: { value: THREE.Vector2 };
-  uSunRange: { value: number };
-  uSunDir: { value: THREE.Vector3 };
-  /** Direct sun irradiance (colour times strength). */
-  uSunColor: { value: THREE.Color };
-  uSkyZenith: { value: THREE.Color };
-  uSkyHorizon: { value: THREE.Color };
-  uSunTint: { value: THREE.Color };
-  uSunStrength: { value: number };
-  /** Baked keyframes k0, k1 and blend t. */
-  uBakeBlend: { value: THREE.Vector3 };
-  uBakeCount: { value: number };
-  /** Rough indirect level used when no bake matches (custom seeds). */
-  uAmbient: { value: THREE.Color };
-  uHasBake: { value: number };
-  uDebug: { value: number };
-  uRimY: { value: number };
-  uTime: { value: number };
-  uWind: { value: number };
-  uBounds: { value: THREE.Texture | null };
-  uLength: { value: number };
-  uCamPos: { value: THREE.Vector3 };
-  /** Distance over which GPU displacement fades out (start, end). */
-  uDispFade: { value: THREE.Vector2 };
-  /** Surface of the stream in the narrows. */
-  uWaterY: { value: number };
+  uDepthPass: { value: number };
+  uClipY: { value: number };
 }
 
-export function createSharedUniforms(rimY: number, length: number): SharedUniforms {
+export function createCanyonUniforms(waterY: number, streamStart: number): CanyonUniforms {
   return {
+    uTime: { value: 0 },
+    uWind: { value: 0.35 },
+    uSunDir: { value: new THREE.Vector3(0.08, 0.96, -0.25).normalize() },
+    uSunColor: { value: new THREE.Color(0xfff1d6) },
+    uSunStrength: { value: 5.2 },
+    uSkyZenith: { value: new THREE.Color(0x285eb8) },
+    uSkyHorizon: { value: new THREE.Color(0x9ecae8) },
+    uBounceColor: { value: new THREE.Color(0xe85a14) },
+    uShadowTint: { value: new THREE.Color(0x1b1024) },
+    uBeamPos: { value: new THREE.Vector3(0.8, 0.25, 7.4) },
+    uBeamStrength: { value: 1.0 },
+    uWaterY: { value: waterY },
+    uStreamStart: { value: streamStart },
     uSunDepth: { value: null },
     uSunMatrix: { value: new THREE.Matrix4() },
-    uSunTexel: { value: new THREE.Vector2(1 / 1024, 1 / 4096) },
-    uSunBias: { value: 0.0002 },
-    uSunWorldTexel: { value: new THREE.Vector2(0.02, 0.02) },
-    uSunRange: { value: 100 },
-    uSunDir: { value: new THREE.Vector3(0, 1, 0) },
-    uSunColor: { value: new THREE.Color(1, 1, 1) },
-    uSkyZenith: { value: new THREE.Color(0.1, 0.2, 0.5) },
-    uSkyHorizon: { value: new THREE.Color(0.4, 0.5, 0.6) },
-    uSunTint: { value: new THREE.Color(1, 1, 1) },
-    uSunStrength: { value: 1 },
-    uBakeBlend: { value: new THREE.Vector3(0, 0, 0) },
-    uBakeCount: { value: 1 },
-    uAmbient: { value: new THREE.Color(0.2, 0.08, 0.05) },
-    uHasBake: { value: 0 },
-    uDebug: { value: 0 },
-    uRimY: { value: rimY },
-    uTime: { value: 0 },
-    uWind: { value: 0.4 },
-    uBounds: { value: null },
-    uLength: { value: length },
-    uCamPos: { value: new THREE.Vector3() },
-    uDispFade: { value: new THREE.Vector2(14, 24) },
-    uWaterY: { value: -100 },
+    uSunTexel: { value: new THREE.Vector2(1 / 2048, 1 / 2048) },
+    uSunBias: { value: 0.00055 },
+    uDepthPass: { value: 0 },
+    uClipY: { value: -100 },
   };
 }
 
-export const COMMON_FRAG = /* glsl */ `
-${NOISE_GLSL}
-${SUN_SHADOW_GLSL}
-${SLOT_GLSL}
-${TRIPLANAR_GLSL}
-${DECODE_GLSL}
+const SHARED_GLSL = /* glsl */ `
+float hash31(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  vec3 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash31(i + vec3(0,0,0)), hash31(i + vec3(1,0,0)), u.x),
+        mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), u.x), u.y),
+    mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), u.x),
+        mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), u.x), u.y),
+    u.z
+  );
+}
+
+float fbm3(vec3 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += a * vnoise3(p);
+    p = p * 2.03 + vec3(13.1, 7.7, 5.3);
+    a *= 0.5;
+  }
+  return v;
+}
+
+vec4 triSample(sampler2D tex, vec3 p, vec3 n) {
+  vec3 w = pow(abs(n), vec3(4.0));
+  w /= max(w.x + w.y + w.z, 1e-5);
+  return texture(tex, p.zy) * w.x + texture(tex, p.xz) * w.y + texture(tex, p.xy) * w.z;
+}
+
+vec3 triNormal(sampler2D tex, vec3 p, vec3 n, float strength) {
+  vec3 w = pow(abs(n), vec3(4.0));
+  w /= max(w.x + w.y + w.z, 1e-5);
+  vec3 tx = texture(tex, p.zy).xyz * 2.0 - 1.0;
+  vec3 ty = texture(tex, p.xz).xyz * 2.0 - 1.0;
+  vec3 tz = texture(tex, p.xy).xyz * 2.0 - 1.0;
+  tx.xy *= strength; ty.xy *= strength; tz.xy *= strength;
+  vec3 nx = vec3(0.0, tx.y, tx.x) + vec3(n.x, 0.0, 0.0);
+  vec3 ny = vec3(ty.x, 0.0, ty.y) + vec3(0.0, n.y, 0.0);
+  vec3 nz = vec3(tz.x, tz.y, 0.0) + vec3(0.0, 0.0, n.z);
+  return normalize(nx * w.x + ny * w.y + nz * w.z + n * 0.001);
+}
+
+uniform sampler2D uSunDepth;
+uniform mat4 uSunMatrix;
+uniform vec2 uSunTexel;
+uniform float uSunBias;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
-uniform vec3 uBakeBlend;
-uniform float uBakeCount;
-uniform vec3 uAmbient;
-uniform float uHasBake;
-uniform float uDebug;
-uniform sampler2D tBake;
-uniform sampler2D tBakeDir;
-uniform vec2 uBakeSize;
-uniform vec2 uBakeScale;
-uniform float uBakeMinRow;
+uniform float uSunStrength;
+uniform vec3 uSkyZenith;
+uniform vec3 uSkyHorizon;
+uniform vec3 uBounceColor;
+uniform vec3 uShadowTint;
+uniform vec3 uBeamPos;
+uniform float uBeamStrength;
+uniform float uWaterY;
+uniform float uStreamStart;
 uniform float uTime;
-uniform float uWind;
-varying vec3 vWorld;
-varying vec3 vNormal;
-varying vec2 vGrid;
+uniform float uDepthPass;
+uniform float uClipY;
 
-/** Multi-bounce irradiance from the offline bake, blended between two hours. */
-vec3 bakedIrradiance() {
-  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0, uBakeMinRow), uBakeSize - 1.0);
-  float u = (g.x + 0.5) / uBakeSize.x;
-  float v0 = (uBakeBlend.x * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
-  float v1 = (uBakeBlend.y * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
-  vec3 a = decodeBake(texture2D(tBake, vec2(u, v0)).rgb);
-  vec3 b = decodeBake(texture2D(tBake, vec2(u, v1)).rgb);
-  return mix(uAmbient, mix(a, b, uBakeBlend.z), uHasBake);
+float sampleSunShadow(vec3 worldPos, vec3 Ng, float NoL) {
+  float slopeBias = uSunBias + (1.0 - clamp(NoL, 0.0, 1.0)) * 0.0014;
+  vec4 sc = uSunMatrix * vec4(worldPos + Ng * 0.045 + uSunDir * 0.04, 1.0);
+  vec3 proj = sc.xyz / sc.w * 0.5 + 0.5;
+  if (proj.x < 0.002 || proj.x > 0.998 || proj.y < 0.002 || proj.y > 0.998 || proj.z > 0.999) {
+    return 0.0;
+  }
+  float cur = proj.z - slopeBias;
+  // Interleaved gradient noise rotation for smooth, staircase-free 12-tap Poisson PCF penumbra
+  float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+  float ca = cos(ang), sa = sin(ang);
+  mat2 rot = mat2(ca, -sa, sa, ca);
+  vec2 spread = uSunTexel * 2.6;
+  const vec2 disk[12] = vec2[12](
+    vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696,  0.457),
+    vec2(-0.203,  0.621), vec2( 0.962, -0.195), vec2( 0.473, -0.480),
+    vec2( 0.519,  0.767), vec2( 0.185, -0.893), vec2( 0.507,  0.064),
+    vec2( 0.896,  0.412), vec2(-0.322, -0.933), vec2(-0.792, -0.598)
+  );
+  float sum = 0.0;
+  for (int i = 0; i < 12; i++) {
+    vec2 off = rot * disk[i] * spread;
+    float d = texture(uSunDepth, proj.xy + off).r;
+    sum += cur <= d ? 1.0 : 0.0;
+  }
+  return sum / 12.0;
 }
+
+float ggxD(float NoH, float rough) {
+  float a = max(rough * rough, 0.02);
+  float a2 = a * a;
+  float d = NoH * NoH * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * d * d);
+}
+
 /**
- * How much more (or less) bounce light a bump receives than the smooth wall
- * under it, from the baked direction the light mostly arrives from.
+ * Calibrated Antelope / Narrows multi-bounce lighting:
+ * - Strong shadow-mapped direct sun
+ * - Rich fiery tangerine/amber radiosity bounce ONLY on upward-lit & beam-adjacent rock
+ * - Deep espresso-violet / cool slate shadow crevices so sculptural relief pops dramatically!
  */
-float bakedRelief(vec3 N, vec3 Ng) {
-  vec2 g = clamp(vGrid * uBakeScale, vec2(0.0, uBakeMinRow), uBakeSize - 1.0);
-  float u = (g.x + 0.5) / uBakeSize.x;
-  float v0 = (uBakeBlend.x * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
-  float v1 = (uBakeBlend.y * uBakeSize.y + g.y + 0.5) / (uBakeSize.y * uBakeCount);
-  vec4 d = mix(texture2D(tBakeDir, vec2(u, v0)), texture2D(tBakeDir, vec2(u, v1)), uBakeBlend.z);
-  vec3 dir = normalize(d.xyz * 2.0 - 1.0);
-  float conc = d.a * uHasBake;
-  return max(0.08, 1.0 + 2.6 * conc * (dot(N, dir) - dot(Ng, dir)));
+vec3 shadeCanyon(
+  vec3 p,
+  vec3 N,
+  vec3 Ng,
+  vec3 albedo,
+  float rough,
+  float ao,
+  float skyVis,
+  float finBoost,
+  float wetAmount
+) {
+  vec3 V = normalize(cameraPosition - p);
+  float NoV = max(dot(N, V), 0.02);
+  float NoL = max(dot(N, uSunDir), 0.0);
+  float shadow = sampleSunShadow(p, Ng, NoL);
+
+  float f0 = mix(0.03, 0.06, wetAmount);
+  vec3 H = normalize(V + uSunDir);
+  float NoH = max(dot(N, H), 0.0);
+  float VoH = max(dot(V, H), 0.0);
+  float F = f0 + (1.0 - f0) * pow(1.0 - VoH, 5.0);
+  float spec = ggxD(NoH, rough) * F / max(4.0 * NoV, 0.08);
+  vec3 direct = (albedo / 3.14159 + vec3(spec) * (1.0 - rough * 0.5)) * uSunColor * uSunStrength * NoL * shadow;
+
+  // 1) Upper-slit warm Navajo bounce: intense fiery orange on upward-facing curved fins,
+  //    falling off steeply underneath overhangs (Antelope's signature gold-over-violet contrast!)
+  float upFace = smoothstep(-0.12, 0.82, N.y);
+  float slitLight = pow(clamp(skyVis, 0.0, 1.0), 1.65);
+  float grottoOpen = smoothstep(uStreamStart - 0.8, uStreamStart + 4.5, p.z);
+  vec3 fieryBounce = mix(vec3(0.85, 0.22, 0.04), vec3(1.18, 0.52, 0.14), upFace) * (0.65 + 0.70 * finBoost);
+  vec3 upperIndirect = albedo * fieryBounce * slitLight * (0.14 + 0.86 * upFace) * (0.38 + 0.44 * uBeamStrength);
+
+  // 2) Floor sun-pool radiosity: intense golden-amber bounce radiating UP from the sunbeam landing spot!
+  vec3 toPool = uBeamPos - p;
+  float poolDist = length(toPool);
+  vec3 poolDir = toPool / max(poolDist, 0.05);
+  float poolAtten = uBeamStrength * 2.4 / (1.0 + 0.34 * poolDist * poolDist);
+  float poolNdot = clamp(dot(N, poolDir) * 0.85 + 0.15, 0.0, 1.0);
+  vec3 poolBounce = albedo * vec3(1.45, 0.52, 0.10) * poolAtten * poolNdot;
+
+  // 3) Cool cerulean sky fill from the slit (stronger in the open grotto, crisp in shadows)
+  vec3 skyCol = mix(uSkyZenith, uSkyHorizon, 0.38);
+  vec3 skyFill = albedo * skyCol * slitLight * (0.08 + 0.36 * grottoOpen) * (0.18 + 0.82 * upFace);
+
+  // Specular wet sky/wall reflection on damp rocks & cobbles
+  vec3 R = reflect(-V, N);
+  float fresnelV = f0 + (1.0 - f0) * pow(1.0 - NoV, 5.0);
+  vec3 wetEnv = mix(uBounceColor * 0.18, skyCol * 0.85, clamp(R.y * 0.7 + 0.3, 0.0, 1.0));
+  vec3 envSpec = wetEnv * fresnelV * (0.2 + 0.8 * skyVis) * mix(0.12, 1.55, wetAmount) * (1.0 - rough);
+
+  // Deep dramatic overhang shadow floor (rich espresso-violet in dry slot, cool dark slate in grotto)
+  float underHang = smoothstep(0.1, -0.65, N.y);
+  vec3 shadowCol = mix(uShadowTint, vec3(0.06, 0.10, 0.15), grottoOpen * 0.6);
+  vec3 deepAmbient = albedo * shadowCol * (0.13 + 0.16 * underHang);
+
+  // Strongly sculpt crevices with cavity AO^1.85 so dark cracks pop like a real photograph!
+  float aoSculpt = pow(clamp(ao, 0.06, 1.0), 1.85);
+  vec3 indirect = (upperIndirect + poolBounce + skyFill + deepAmbient) * aoSculpt + envSpec * ao;
+
+  // Subtle turquoise-water bounce light onto damp overhangs above the stream
+  float aboveWater = p.y - uWaterY;
+  float waterBounceMask = grottoOpen * smoothstep(-0.04, 0.12, aboveWater) * (1.0 - smoothstep(0.2, 2.5, aboveWater));
+  float downFace = clamp(-N.y * 0.65 + 0.35, 0.0, 1.0);
+  indirect += albedo * vec3(0.06, 0.44, 0.42) * waterBounceMask * downFace * (0.25 + 0.4 * skyVis) * ao;
+
+  return direct + indirect;
 }
 `;
 
-const COMMON_VERT = /* glsl */ `
-${TRIPLANAR_GLSL}
-attribute vec2 aGrid;
-uniform sampler2D tDisp;
-uniform float uDispAmp;
-uniform float uDispScale;
-uniform vec2 uDispFade;
-uniform vec3 uCamPos;
-varying vec3 vWorld;
-varying vec3 vNormal;
-varying vec2 vGrid;
-`;
-
-/**
- * Sandstone walls: GPU-displaced from a scanned height map, triplanar scanned
- * albedo and normals, bedding colours that follow the strata coordinate, live
- * sun with the canyon's shadow map and multi-bounce light from the bake.
- */
-export function createWallMaterial(a: PbrSet, b: PbrSet, bake: BakeSurface | null, shared: SharedUniforms): THREE.ShaderMaterial {
+export function createWallMaterial(wallA: PbrSet, wallB: PbrSet, shared: CanyonUniforms): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       ...shared,
-      tADiff: { value: a.diff }, tANor: { value: a.nor }, tAArm: { value: a.arm },
-      tBDiff: { value: b.diff }, tBNor: { value: b.nor },
-      tDisp: { value: a.disp },
-      tBake: { value: bake?.texture ?? null },
-      tBakeDir: { value: bake?.dir ?? null },
-      uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
-      uBakeScale: { value: new THREE.Vector2(0.5, 0.5) },
-      // Wall samples below the sand read light leaking under it: start at 1 m.
-      uBakeMinRow: { value: 0.5 * 1.9 * 5 },
-      uDispAmp: { value: 0.02 },
-      uDispScale: { value: 0.42 },
-      uNormalScale: { value: 0.3 },
-      uWetStart: { value: 1e4 },
+      tADiff: { value: wallA.diff },
+      tANor: { value: wallA.nor },
+      tAArm: { value: wallA.arm },
+      tBDiff: { value: wallB.diff },
+      tBNor: { value: wallB.nor },
+      tBArm: { value: wallB.arm },
     },
     vertexShader: /* glsl */ `
-      ${COMMON_VERT}
       attribute float aStrata;
       attribute float aSky;
-      attribute float aGroove;
+      attribute float aAO;
+      attribute float aFin;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
       varying float vStrata;
-      varying float vGroove;
       varying float vSky;
+      varying float vAO;
+      varying float vFin;
+      varying float vViewZ;
       void main() {
-        vec3 n = normalize(normal);
-        vec3 p = position;
-        float fade = 1.0 - smoothstep(uDispFade.x, uDispFade.y, distance(p, uCamPos));
-        // Scanned relief at two scales, plus fine flutes cut along the bedding.
-        float h = triHeight(tDisp, p * uDispScale, n) * 0.7 + triHeight(tDisp, p * uDispScale * 2.7 + 0.37, n) * 0.3 - 0.5;
-        float flute = sin(aStrata * 23.0 + p.z * 0.6) * 0.5 + sin(aStrata * 57.0 - p.z * 0.9) * 0.25;
-        p += n * ((h - 0.5) * uDispAmp + (flute - 0.75) * 0.006 * (1.0 - aGroove)) * fade;
-        vWorld = p;
-        vNormal = n;
-        vGrid = aGrid;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorld = wp.xyz;
+        vNormal = normalize(mat3(modelMatrix) * normal);
         vStrata = aStrata;
-        vGroove = aGroove;
         vSky = aSky;
-        gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
-      }`,
+        vAO = aAO;
+        vFin = aFin;
+        vec4 mv = viewMatrix * wp;
+        vViewZ = -mv.z;
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
     fragmentShader: /* glsl */ `
-      ${COMMON_FRAG}
-      ${STRATA_GLSL}
+      ${SHARED_GLSL}
       ${CAUSTIC_GLSL}
-      uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tDisp;
-      uniform float uDispScale;
-      uniform float uWaterY;
-      uniform float uWetStart;
-      uniform float uNormalScale;
+      uniform sampler2D tADiff, tANor, tAArm, tBDiff, tBNor, tBArm;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
       varying float vStrata;
-      varying float vGroove;
       varying float vSky;
+      varying float vAO;
+      varying float vFin;
+      varying float vViewZ;
+
+      vec3 navajoStrata(float s) {
+        // Rich, saturated Antelope & Zion Navajo sandstone bands (no washed-out beige!)
+        vec3 c0 = vec3(0.42, 0.14, 0.06); // deep burnt sienna
+        vec3 c1 = vec3(0.68, 0.28, 0.10); // rich Navajo amber-orange
+        vec3 c2 = vec3(0.76, 0.44, 0.20); // warm golden-ochre seam
+        vec3 c3 = vec3(0.28, 0.09, 0.05); // dark hematite iron-oxide vein
+        vec3 c4 = vec3(0.58, 0.20, 0.08); // glowing terracotta
+        float t = fract(s * 0.24);
+        vec3 col = mix(c0, c1, smoothstep(0.0, 0.24, t));
+        col = mix(col, c2, smoothstep(0.24, 0.36, t) * (1.0 - smoothstep(0.36, 0.48, t)));
+        col = mix(col, c3, smoothstep(0.47, 0.53, t) * (1.0 - smoothstep(0.53, 0.60, t)));
+        col = mix(col, c4, smoothstep(0.60, 0.80, t));
+        col = mix(col, c0, smoothstep(0.84, 1.0, t));
+        return col;
+      }
+
       void main() {
+        if (uClipY > -50.0 && vWorld.y < uClipY) discard;
         vec3 Ng = normalize(vNormal);
         if (!gl_FrontFacing) Ng = -Ng;
         vec3 p = vWorld;
-        // Two scanned rocks mixed by a slow noise so no single scan repeats.
-        float mixB = smoothstep(0.35, 0.65, vnoise(vec3(p.z * 0.07, vStrata * 0.18, 3.0)));
-        vec3 pa = p * uDispScale, pb = p * uDispScale * 0.61 + vec3(0.21, 0.47, 0.13);
-        vec3 dA = triSample(tADiff, pa, Ng).rgb, dB = triSample(tBDiff, pb, Ng).rgb;
-        vec3 dA2 = triSample(tADiff, p * 0.09 + 0.5, Ng).rgb;
-        vec3 avgA = textureLod(tADiff, vec2(0.5), 12.0).rgb, avgB = textureLod(tBDiff, vec2(0.5), 12.0).rgb;
-        vec3 detail = mix(dA / max(avgA, vec3(0.03)), dB / max(avgB, vec3(0.03)), mixB * 0.6);
-        detail *= mix(1.0, dot(dA2 / max(avgA, vec3(0.03)), vec3(0.33)), 0.15);
-        float lumD = dot(detail, vec3(0.3, 0.5, 0.2));
-        // Bedding: thick colour beds with wavy, cross-bedded laminae inside them.
-        float warp = fbm3(vec3(p.z * 0.05, vStrata * 0.12, 1.7));
-        float s = vStrata + 1.4 * warp + 0.25 * sin(p.z * 0.21 + vStrata * 0.3);
-        vec3 albedo = strataAlbedo(s);
-        float lam = s * 7.0 + sin(p.z * 0.9 + s * 0.8) * 0.35;
-        float lamAA = 1.0 - smoothstep(0.35, 0.9, fwidth(lam));
-        float laminae = smoothstep(0.55, 1.0, sin(lam * 6.2831) * 0.5 + 0.5) * lamAA;
-        // Hairline laminae: irregular spacing, and only in some beds.
-        float hair = s * 31.0 + warp * 4.0 + fbm3(vec3(p.z * 0.3, s * 0.5, 4.0)) * 6.0;
-        float hairPatch = smoothstep(0.45, 0.7, vnoise(vec3(p.z * 0.11, s * 0.35, 6.0)));
-        float hairAA = (1.0 - smoothstep(0.3, 0.8, fwidth(hair))) * hairPatch;
-        albedo *= 1.0 - 0.08 * laminae - 0.05 * hairAA * smoothstep(0.6, 1.0, sin(hair * 6.2831));
-        // Iron staining and paler wind-polished patches.
-        float stain = fbm3(vec3(p.x * 0.4, p.y * 0.15, p.z * 0.25));
-        albedo *= mix(vec3(1.0), vec3(1.08, 0.92, 0.9), smoothstep(0.55, 0.8, stain));
-        albedo *= mix(vec3(1.0), vec3(0.8, 0.7, 0.68), vGroove * 0.5);
-        albedo = mix(albedo, albedo * vec3(1.15, 1.08, 1.02), (1.0 - smoothstep(0.3, 2.5, p.y)) * 0.5);
-        albedo *= pow(clamp(lumD, 0.3, 2.0), 0.3) * mix(vec3(1.0), detail / max(lumD, 0.05), 0.3);
-        // Along the stream: a dark damp band, water stains and moss where seeps keep the rock wet.
-        float wetZone = smoothstep(uWetStart, uWetStart + 8.0, p.z);
-        float above = p.y - uWaterY;
-        float damp = (1.0 - smoothstep(0.25, 0.7 + 0.3 * warp, above)) * wetZone;
-        float seep = smoothstep(0.55, 0.8, vnoise(vec3(p.z * 0.6, p.y * 0.08, 11.0))) * (1.0 - smoothstep(0.0, 3.0 + 2.0 * warp, above));
-        albedo *= 1.0 - 0.38 * max(damp, seep * 0.7 * wetZone);
-        float mossN = fbm3(vec3(p.x * 2.0, p.y * 2.5, p.z * 2.0)) * 0.5 + vnoise(vec3(p.z * 0.4, p.y * 0.5, 5.0)) * 0.7;
-        float moss = smoothstep(0.55, 0.75, mossN) * (1.0 - smoothstep(0.1, 1.1 + seep * 1.5, above)) * smoothstep(-0.02, 0.06, above) * wetZone;
-        albedo = mix(albedo, vec3(0.16, 0.22, 0.07) * (0.7 + 0.6 * dot(detail, vec3(0.33))), moss * 0.85);
-        albedo = clamp(albedo, 0.0, 0.85);
+        float dist = length(cameraPosition - p);
 
-        vec3 nA = triNormal(tANor, pa, Ng, uNormalScale);
-        vec3 nB = triNormal(tBNor, pb, Ng, uNormalScale * 0.8);
-        vec3 N = normalize(mix(nA, nB, mixB * 0.6));
-        // Wind-laid laminae stand out as fine ridges a few centimetres apart:
-        // bump the normal across them so they catch the light (Mikkelsen 2010).
-        float ridge = (sin(hair * 6.2831) * 0.5 * hairAA + sin(lam * 6.2831) * 0.3 * lamAA) * 0.0005;
+        // Triplanar 2K CC0 Poly Haven scans blended across two scales
+        float blendB = smoothstep(0.32, 0.68, fbm3(vec3(p.z * 0.18, vStrata * 0.28, 2.4)));
+        vec3 pA = p * 0.46;
+        vec3 pB = p * 0.28 + vec3(0.31, 0.57, 0.19);
+        vec3 diffA = triSample(tADiff, pA, Ng).rgb;
+        vec3 diffB = triSample(tBDiff, pB, Ng).rgb;
+        vec3 armA = triSample(tAArm, pA, Ng).rgb;
+        vec3 armB = triSample(tBArm, pB, Ng).rgb;
+        vec3 scanDiff = mix(diffA, diffB, blendB * 0.65);
+        vec3 scanArm = mix(armA, armB, blendB * 0.6);
+
+        float scanLum = dot(scanDiff, vec3(0.299, 0.587, 0.114));
+        vec3 detailFactor = mix(vec3(scanLum / 0.38), scanDiff / max(scanLum, 0.04) * (scanLum / 0.38), 0.38);
+        detailFactor = clamp(detailFactor, 0.42, 1.52);
+
+        float warp = fbm3(vec3(p.z * 0.18, vStrata * 0.22, p.x * 0.18));
+        float s = vStrata + warp * 0.85;
+        vec3 albedo = navajoStrata(s);
+
+        // Anti-aliased fine sedimentary laminae (fades cleanly with distance — zero moire!)
+        float nearFade = 1.0 - smoothstep(5.0, 15.0, dist);
+        float lam1 = s * 8.5 + sin(p.z * 1.3 + s * 0.8) * 0.4;
+        float lam2 = s * 22.0 + warp * 4.0;
+        float aa1 = (1.0 - smoothstep(0.22, 0.62, fwidth(lam1))) * (0.4 + 0.6 * nearFade);
+        float aa2 = (1.0 - smoothstep(0.18, 0.50, fwidth(lam2))) * nearFade;
+        float band1 = sin(lam1 * 6.28318) * 0.5 + 0.5;
+        float band2 = sin(lam2 * 6.28318) * 0.5 + 0.5;
+        albedo *= 1.0 - 0.16 * smoothstep(0.60, 1.0, band1) * aa1 - 0.08 * smoothstep(0.68, 1.0, band2) * aa2;
+
+        albedo *= detailFactor;
+
+        // Warm ochre-tan sandstone modulation in the grotto stream walls (like Zion Narrows)
+        float grotto = smoothstep(uStreamStart - 1.0, uStreamStart + 4.0, p.z);
+        albedo = mix(albedo, albedo * vec3(1.04, 1.08, 0.95), grotto * 0.38);
+        albedo *= mix(0.76, 1.15, vFin);
+
+        // Wet waterline band, water-seep streaks, and damp velvety moss
+        float above = p.y - uWaterY;
+        float wetBand = grotto * (1.0 - smoothstep(0.06, 0.55 + 0.25 * warp, above));
+        float seep = grotto * smoothstep(0.58, 0.82, vnoise3(vec3(p.z * 0.95, p.y * 0.18, 9.2)))
+                   * (1.0 - smoothstep(0.0, 2.2 + 1.0 * warp, above));
+        float wetAmt = clamp(max(wetBand, seep * 0.6), 0.0, 1.0);
+        albedo *= mix(1.0, 0.44, wetAmt);
+
+        float mossNoise = fbm3(vec3(p.x * 2.8, p.y * 3.2, p.z * 2.8));
+        float mossMask = grotto
+          * smoothstep(0.48, 0.68, mossNoise)
+          * smoothstep(-0.02, 0.08, above)
+          * (1.0 - smoothstep(0.18, 1.15 + seep * 1.0, above))
+          * clamp(Ng.y * 0.8 + 0.55, 0.0, 1.0);
+        vec3 mossCol = vec3(0.09, 0.19, 0.05) * (0.7 + 0.65 * vnoise3(p * 18.0));
+        albedo = mix(albedo, mossCol, mossMask * 0.84);
+
+        vec3 nA = triNormal(tANor, pA, Ng, 1.1);
+        vec3 nB = triNormal(tBNor, pB, Ng, 0.95);
+        vec3 N = normalize(mix(nA, nB, blendB * 0.6));
+
+        // Clean distance-faded strata micro-relief bump (zero grazing-angle shimmering!)
+        float ridgeH = (band1 * 0.0022 * aa1 + band2 * 0.0008 * aa2) * nearFade * (1.0 - mossMask * 0.7);
         vec3 dpx = dFdx(p), dpy = dFdy(p);
-        float dhx = dFdx(ridge), dhy = dFdy(ridge);
+        float dhx = dFdx(ridgeH), dhy = dFdy(ridgeH);
         vec3 r1 = cross(dpy, N), r2 = cross(N, dpx);
         float det = dot(dpx, r1);
-        vec3 grad = (sign(det) * (dhx * r1 + dhy * r2)) / max(abs(det), 1e-8);
-        N = normalize(abs(det) > 1e-10 ? N - grad : N);
-        float ao = mix(1.0, triSample(tAArm, pa, Ng).r, 0.8) * (1.0 - 0.25 * vGroove);
+        if (abs(det) > 1e-7) {
+          vec3 grad = clamp(sign(det) * (dhx * r1 + dhy * r2) / abs(det), vec3(-0.35), vec3(0.35));
+          N = normalize(N - grad);
+        }
 
-        // The shadow caster is the smooth baked mesh; step clear of the carved
-        // relief (and towards the sun) so the relief never shadows itself in stripes.
-        float vis = sunVisibilityPCF(vWorld + Ng * 0.06 + uSunDir * 0.05);
-        if (vis > 0.0) vis *= slotOpen(vWorld + Ng * 0.05, uSunDir);
-        vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
-        // Bounce light arrives mostly from the sunlit rock around the crack:
-        // bumps facing up-slot catch a little more of it.
-        vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, Ng);
-        // In a slot the bounce light pours down from the sunlit rock near the
-        // crack: faces turned up glow warm orange, undercut faces turned down
-        // see only the deep, many-times-bounced light and go violet.
-        float up = clamp(N.y * 0.8 + 0.32, 0.0, 1.0);
-        // Near the floor the upturned faces see the dim slot around them, not the crack.
-        float ground = mix(0.25, uWaterY, wetZone);
-        up *= 0.45 + 0.55 * smoothstep(0.4, 3.0, p.y - ground);
-        indirect *= mix(vec3(0.5, 0.36, 0.6), vec3(1.7, 1.3, 0.85), up * up * (3.0 - 2.0 * up));
-        // Light thrown up by the stream dances on the rock just above it.
-        float rip = caustics(vec2(p.z * 2.2 + p.x * 0.6, p.y * 3.5), uTime * 0.8);
-        indirect *= 1.0 + wetZone * (rip - 0.35) * 0.35 * smoothstep(0.02, 0.12, above) * (1.0 - smoothstep(0.15, 0.7, above));
-        vec3 col = albedo / 3.14159 * (direct + indirect);
-        if (uDebug > 1.5) col = vec3(vis, max(dot(N, uSunDir), 0.0), max(dot(Ng, uSunDir), 0.0)) * 0.3;
-        else if (uDebug > 0.5) col = vec3(fract(log2(dot(bakedIrradiance(), vec3(0.3, 0.6, 0.1)) + 1e-6) / 4.0), vGrid.y / 170.0, 0.0) * 0.2;
-        gl_FragColor = vec4(col, 1.0);
-      }`,
+        float rough = clamp(mix(scanArm.g * 0.92, 0.22, wetAmt * 0.85), 0.18, 0.96);
+        rough = mix(rough, 0.92, mossMask);
+        float ao = clamp(vAO * mix(0.52, 1.0, scanArm.r), 0.12, 1.0);
+
+        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, vFin, wetAmt);
+
+        // Animated water caustics underwater & softly bounced onto wet overhangs
+        float subMask = grotto * smoothstep(0.04, -0.05, above);
+        float reflCausticMask = grotto * smoothstep(-0.02, 0.12, above) * (1.0 - smoothstep(0.25, 2.0, above)) * clamp(-N.y * 0.7 + 0.45, 0.0, 1.0);
+        if (subMask > 0.01 || reflCausticMask > 0.01) {
+          float cVal = caustics(p.xz * 1.45 + vec2(0.0, p.y * 0.3), uTime);
+          col += albedo * vec3(0.35, 0.85, 0.82) * cVal * (subMask * 0.75 + reflCausticMask * 0.28) * (0.35 + 0.65 * vSky);
+        }
+
+        // Subtle atmospheric depth in the far grotto bend
+        float fogAmt = 1.0 - exp(-dist * dist * 0.00038);
+        vec3 fogCol = mix(vec3(0.14, 0.06, 0.04), vec3(0.10, 0.20, 0.22), grotto * 0.6);
+        col = mix(col, fogCol, fogAmt * 0.35);
+
+        if (uDepthPass > 0.5) {
+          gl_FragColor = vec4(col, vViewZ);
+        } else {
+          gl_FragColor = vec4(col, 1.0);
+        }
+      }
+    `,
   });
 }
 
-/** Sand floor with real ripple relief near the camera and scanned grain detail. */
-export function createFloorMaterial(sand: PbrSet, bake: BakeSurface | null, shared: SharedUniforms): THREE.ShaderMaterial {
+export function createFloorMaterial(sand: PbrSet, shared: CanyonUniforms): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       ...shared,
-      tSDiff: { value: sand.diff }, tSNor: { value: sand.nor }, tSArm: { value: sand.arm },
-      tDisp: { value: sand.disp },
-      tBake: { value: bake?.texture ?? null },
-      tBakeDir: { value: bake?.dir ?? null },
-      uBakeSize: { value: new THREE.Vector2(bake?.cols ?? 1, bake?.rows ?? 1) },
-      uBakeScale: { value: new THREE.Vector2(0.5, 1) },
-      uBakeMinRow: { value: 0 },
-      uDispAmp: { value: 0.02 },
-      uDispScale: { value: 0.6 },
-      uWetStart: { value: 1e4 },
+      tSandDiff: { value: sand.diff },
+      tSandNor: { value: sand.nor },
+      tSandArm: { value: sand.arm },
     },
     vertexShader: /* glsl */ `
-      ${COMMON_VERT}
-      ${NOISE_GLSL}
-      uniform float uTime;
-      uniform float uWind;
-      float ripples(vec2 xz) {
-        float warp = fbm3(vec3(xz * 0.6, 1.0)) * 1.6;
-        float ph = xz.y * 52.0 + warp * 9.0 + sin(xz.x * 3.1 + xz.y * 0.7) * 1.5 - uTime * uWind * 0.6;
-        float saw = fract(ph / 6.2831);
-        float rip = saw < 0.72 ? saw / 0.72 : (1.0 - saw) / 0.28;
-        return (rip - 0.5) * (0.35 + 0.65 * vnoise(vec3(xz * 0.5, 9.0)));
-      }
+      attribute float aSky;
+      attribute float aAO;
+      attribute float aWet;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vSky;
+      varying float vAO;
+      varying float vWet;
+      varying float vViewZ;
       void main() {
-        vec3 p = position;
-        float fade = 1.0 - smoothstep(uDispFade.x * 0.6, uDispFade.y * 0.6, distance(p, uCamPos));
-        float h = texture2D(tDisp, p.xz * uDispScale).r - 0.5;
-        p.y += (h * uDispAmp + ripples(p.xz) * 0.012) * fade;
-        vWorld = p;
-        vNormal = normal;
-        vGrid = aGrid;
-        gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
-      }`,
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorld = wp.xyz;
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        vSky = aSky;
+        vAO = aAO;
+        vWet = aWet;
+        vec4 mv = viewMatrix * wp;
+        vViewZ = -mv.z;
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
     fragmentShader: /* glsl */ `
-      ${COMMON_FRAG}
+      ${SHARED_GLSL}
       ${CAUSTIC_GLSL}
-      uniform sampler2D tSDiff, tSNor, tSArm;
-      uniform float uDispScale;
-      uniform float uWaterY;
-      uniform float uWetStart;
-      // Sand grains: a cell pattern a few millimetres across, each grain its
-      // own colour (quartz, iron-stained, dark mineral) with a rounded top.
-      vec3 grains(vec2 x, out vec2 bump) {
-        vec2 n = floor(x), f = fract(x);
-        float best = 8.0; vec2 id = n, rv = vec2(0.0);
-        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
-          vec2 g = vec2(float(i), float(j));
-          vec2 o = hash22c(n + g);
-          vec2 r = g + o - f;
-          float d = dot(r, r);
-          if (d < best) { best = d; id = n + g; rv = r; }
-        }
-        float h = hash22c(id + 17.0).x, k = hash22c(id + 41.0).y;
-        bump = rv * (1.0 - smoothstep(0.1, 0.5, best));
-        vec3 c = vec3(1.0);
-        if (h < 0.18) c = vec3(1.25, 1.22, 1.15);        // clear quartz
-        else if (h < 0.3) c = vec3(0.62, 0.42, 0.36);    // iron-stained
-        else if (h < 0.36) c = vec3(0.35, 0.33, 0.34);   // dark grains
-        return c * (0.85 + 0.3 * k);
-      }
+      uniform sampler2D tSandDiff, tSandNor, tSandArm;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vSky;
+      varying float vAO;
+      varying float vWet;
+      varying float vViewZ;
+
       void main() {
+        if (uClipY > -50.0 && vWorld.y < uClipY) discard;
+        vec3 Ng = normalize(vNormal);
         vec3 p = vWorld;
-        vec2 suv = p.xz * uDispScale;
-        vec3 sd = texture2D(tSDiff, suv).rgb;
-        vec3 sAvg = textureLod(tSDiff, vec2(0.5), 12.0).rgb;
-        vec3 detail = clamp(sd / max(sAvg, vec3(0.02)), 0.4, 1.8);
-        float big = vnoise(vec3(p.xz * 0.15, 2.0));
-        vec3 sandCol = vec3(0.5, 0.34, 0.24) * (0.88 + 0.24 * big);
-        // Darker, coarser sand gathers in the ripple troughs.
-        float warp = fbm3(vec3(p.xz * 0.6, 1.0)) * 1.6;
-        float ph = p.z * 52.0 + warp * 9.0 + sin(p.x * 3.1 + p.z * 0.7) * 1.5 - uTime * uWind * 0.6;
-        float ripAA = 1.0 - smoothstep(0.8, 2.2, fwidth(ph));
-        float saw = fract(ph / 6.2831);
-        float trough = smoothstep(0.62, 0.78, saw) * (1.0 - smoothstep(0.9, 1.0, saw)) * ripAA;
-        float dRip = (saw < 0.72 ? 1.0 / 0.72 : -1.0 / 0.28) * 52.0 / 6.2831;
-        // Fine sand streaming along the floor in gusts.
-        float flow = fbm3(vec3(p.x * 1.6, p.z * 0.22 - uTime * uWind * 1.1, uTime * 0.07));
-        float streak = smoothstep(0.52, 0.78, flow) * smoothstep(0.02, 0.4, uWind);
-        vec3 albedo = sandCol * mix(vec3(dot(detail, vec3(0.3, 0.5, 0.2))), detail, 0.5);
-        albedo *= 1.0 - 0.12 * trough;
-        albedo = mix(albedo, albedo * vec3(1.18, 1.12, 1.05), streak * 0.7);
-        // Individual grains, coarser in the troughs; they blur into the average far away.
-        vec2 gx = p.xz * mix(260.0, 160.0, trough);
-        float gAA = 1.0 - smoothstep(0.25, 0.7, fwidth(gx.x));
-        vec2 gb;
-        vec3 gc = grains(gx, gb);
-        albedo *= mix(vec3(1.0), gc, gAA * 0.85);
-        vec3 nt = texture2D(tSNor, suv).xyz * 2.0 - 1.0;
-        vec3 N = normalize(vec3(nt.x * 0.8 + gb.x * 0.9 * gAA, 1.0, -nt.y * 0.8 + gb.y * 0.9 * gAA) + vec3(0.0, 0.0, -dRip * 0.012 * ripAA));
-        float ao = mix(1.0, texture2D(tSArm, suv).r, 0.7);
-        // The stream: wet sand at its edge, and a silty bed with caustics under it.
-        float depth = uWaterY - p.y;
-        float wetZone = smoothstep(uWetStart, uWetStart + 8.0, p.z);
-        float wet = smoothstep(-0.05, 0.005, depth) * wetZone;
-        albedo *= mix(1.0, 0.5, wet);
-        albedo = mix(albedo, albedo * vec3(0.8, 0.95, 0.85), smoothstep(0.0, 0.15, depth) * wetZone * 0.6);
-        float vis = sunVisibilityPCF(p + vec3(0.0, 0.05, 0.0) + uSunDir * 0.08);
-        if (vis > 0.0) vis *= slotOpen(p + vec3(0.0, 0.05, 0.0), uSunDir);
-        vec3 direct = uSunColor * max(dot(N, uSunDir), 0.0) * vis;
-        // The floor sits deepest in the slot, under the overhangs: it sees less
-        // of the bright rock near the crack than the walls' upturned faces do.
-        vec3 indirect = bakedIrradiance() * ao * bakedRelief(N, vec3(0.0, 1.0, 0.0)) * vec3(0.72, 0.6, 0.62);
-        // The outermost bake samples sit inside the foot of the walls and read
-        // too bright; the corner where sand meets rock is the darkest place.
-        float edge = abs(vGrid.y / 22.0 - 0.5) * 2.0;
-        indirect *= mix(1.0, 0.4, smoothstep(0.72, 1.0, edge));
-        vec3 col = albedo / 3.14159 * (direct + indirect);
-        if (depth > 0.0) col *= 1.0 + caustics(p.xz, uTime) * vis * 1.5 * wetZone * smoothstep(0.0, 0.05, depth);
-        // Sparkle: a few quartz grains catch the sun like glass.
+        float dist = length(cameraPosition - p);
+
+        vec2 uv1 = p.xz * 0.95;
+        vec2 uv2 = p.xz * 2.6 + vec2(0.41, 0.73);
+        vec3 s1 = texture(tSandDiff, uv1).rgb;
+        vec3 s2 = texture(tSandDiff, uv2).rgb;
+        vec3 arm1 = texture(tSandArm, uv1).rgb;
+
+        // Warm ochre desert sand in dry cathedral -> clean pale cream-buff river sand on the cobble bar!
+        float grotto = smoothstep(uStreamStart - 1.5, uStreamStart + 2.5, p.z);
+        vec3 drySandCol = mix(vec3(0.64, 0.39, 0.22), vec3(0.72, 0.65, 0.54), grotto * 0.85);
+        float scanLum = dot(mix(s1, s2, 0.45), vec3(0.299, 0.587, 0.114));
+        vec3 albedo = drySandCol * clamp(scanLum / 0.46, 0.65, 1.32);
+
+        // Tactile individual sand grains visible up close
+        float grainFine = hash31(floor(vec3(p.x * 280.0, 1.0, p.z * 280.0)));
+        float grainMed = vnoise3(vec3(p.x * 64.0, 2.3, p.z * 64.0));
+        float distFade = 1.0 - smoothstep(1.8, 8.5, dist);
+        albedo *= 1.0 + ((grainFine - 0.5) * 0.28 + (grainMed - 0.5) * 0.18) * distFade;
+
+        // Capillary wet sand rim right along the stream edge
+        float above = p.y - uWaterY;
+        float wetRim = grotto * (1.0 - smoothstep(0.01, 0.20, above));
+        float sub = grotto * smoothstep(0.02, -0.04, above);
+        albedo *= mix(1.0, 0.56, wetRim * (1.0 - sub * 0.35));
+
+        vec3 n1 = texture(tSandNor, uv1).xyz * 2.0 - 1.0;
+        vec3 n2 = texture(tSandNor, uv2).xyz * 2.0 - 1.0;
+        vec2 gGrad = vec2(
+          hash31(floor(vec3(p.x * 260.0 + 1.0, 3.0, p.z * 260.0))) - grainFine,
+          hash31(floor(vec3(p.x * 260.0, 3.0, p.z * 260.0 + 1.0))) - grainFine
+        ) * 0.42 * distFade;
+        vec3 N = normalize(vec3(
+          Ng.x + (n1.x * 0.65 + n2.x * 0.38) + gGrad.x,
+          Ng.y,
+          Ng.z + (n1.y * 0.65 + n2.y * 0.38) + gGrad.y
+        ));
+
+        float rough = mix(clamp(arm1.g * 0.94, 0.72, 0.96), 0.22, wetRim * (1.0 - sub * 0.4));
+        float ao = clamp(vAO * mix(0.68, 1.0, arm1.r), 0.22, 1.0);
+        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, ao, vSky, 0.0, wetRim);
+
+        // True surface-conforming sunlit golden pool where the midday Antelope beam hits the dry sand!
+        float beamR = length(p.xz - uBeamPos.xz);
+        float beamSpot = exp(-beamR * beamR * 2.4) * uBeamStrength * (1.0 - grotto);
+        col += albedo * vec3(1.55, 0.98, 0.44) * beamSpot * (0.65 + 0.35 * max(dot(N, uSunDir), 0.0));
+
+        // Micro-quartz sand sparkles in sunlit areas
         vec3 V = normalize(cameraPosition - p);
-        float glint = pow(max(dot(reflect(-uSunDir, N), V), 0.0), 400.0) * step(1.2, gc.r) * gAA;
-        col += uSunColor * glint * vis * 0.4 * (1.0 - wet);
-        gl_FragColor = vec4(col, 1.0);
-      }`,
+        vec3 H = normalize(V + uSunDir);
+        float glintCell = hash31(floor(vec3(p.x * 220.0, 7.0, p.z * 220.0)));
+        float glint = step(0.962, glintCell) * pow(max(dot(N, H), 0.0), 28.0) * distFade;
+        float shadow = sampleSunShadow(p, Ng, max(dot(N, uSunDir), 0.0));
+        col += uSunColor * glint * (0.18 + (shadow + beamSpot) * 1.6) * (1.0 - sub);
+
+        // Animated golden-turquoise underwater caustics on the riverbed
+        if (sub > 0.01) {
+          float cVal = caustics(p.xz * 1.55, uTime);
+          float depthFade = exp(-max(0.0, -above) * 0.9);
+          col += albedo * vec3(0.45, 0.92, 0.88) * cVal * sub * depthFade * (0.35 + 0.85 * shadow + 0.55 * vSky);
+        }
+
+        if (uDepthPass > 0.5) {
+          gl_FragColor = vec4(col, vViewZ);
+        } else {
+          gl_FragColor = vec4(col, 1.0);
+        }
+      }
+    `,
   });
 }
 
-/** HDR sky, seen only through the crack. Same radiance model the bake used. */
-export function createSkyMaterial(shared: SharedUniforms): THREE.ShaderMaterial {
+export function createStoneMaterial(rock: PbrSet, shared: CanyonUniforms, isGravel: boolean): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
-    side: THREE.BackSide,
-    depthWrite: false,
-    uniforms: { ...shared },
+    uniforms: {
+      ...shared,
+      tRockNor: { value: rock.nor },
+      tRockDiff: { value: rock.diff },
+    },
     vertexShader: /* glsl */ `
-      varying vec3 vDir;
+      attribute float aAO;
+      attribute vec3 iColor;
+      attribute float iSeed;
+      attribute float iSky;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying vec3 vLocal;
+      varying vec3 vColor;
+      varying float vAO;
+      varying float vSeed;
+      varying float vSky;
+      varying float vViewZ;
       void main() {
-        vDir = position;
-        vec4 p = projectionMatrix * mat4(mat3(viewMatrix)) * vec4(position, 1.0);
-        gl_Position = p.xyww;
-      }`,
+        vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        vWorld = wp.xyz;
+        vNormal = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+        vLocal = position;
+        vColor = iColor;
+        vAO = aAO;
+        vSeed = iSeed;
+        vSky = iSky;
+        vec4 mv = viewMatrix * wp;
+        vViewZ = -mv.z;
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
     fragmentShader: /* glsl */ `
-      ${SKY_GLSL}
-      uniform vec3 uSunDir;
-      uniform vec3 uSunColor;
-      varying vec3 vDir;
+      ${SHARED_GLSL}
+      ${CAUSTIC_GLSL}
+      uniform sampler2D tRockNor, tRockDiff;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying vec3 vLocal;
+      varying vec3 vColor;
+      varying float vAO;
+      varying float vSeed;
+      varying float vSky;
+      varying float vViewZ;
+
       void main() {
-        vec3 d = normalize(vDir);
-        vec3 col = skyRadiance(d, uSunDir);
-        // Sun disc: about 0.27 deg radius.
-        col += uSunColor * smoothstep(0.999985, 0.999992, dot(d, uSunDir)) * 6000.0;
-        gl_FragColor = vec4(col, 1.0);
-      }`,
+        if (uClipY > -50.0 && vWorld.y < uClipY) discard;
+        vec3 Ng = normalize(vNormal);
+        vec3 p = vWorld;
+        vec3 lp = vLocal * 2.4 + vec3(vSeed * 19.3, vSeed * 7.1, vSeed * 11.7);
+
+        // Rich mineral grain & crystalline flecks
+        float speck = vnoise3(lp * 24.0) * 0.55 + vnoise3(lp * 62.0) * 0.45;
+        float blotch = fbm3(lp * 2.6);
+        vec3 scanT = triSample(tRockDiff, p * 1.2 + vSeed, Ng).rgb;
+        float scanL = dot(scanT, vec3(0.299, 0.587, 0.114));
+        vec3 albedo = vColor * (0.72 + 0.42 * speck) * (0.76 + 0.42 * blotch) * clamp(scanL / 0.38, 0.72, 1.28);
+
+        // Hair-thin subtle quartz veins on ~30% of larger river cobbles (never chalky stripes!)
+        float vein = 1.0 - smoothstep(0.0, 0.012, abs(sin(dot(lp, vec3(2.4, 4.9, 1.8)) * 2.8 + blotch * 3.2)));
+        albedo = mix(albedo, vec3(0.84, 0.82, 0.78), vein * step(0.68, fract(vSeed * 9.31)) * ${isGravel ? '0.0' : '0.28'});
+
+        // Wet shoreline darkening + glossy sheen near & below waterline
+        float grotto = smoothstep(uStreamStart - 1.5, uStreamStart + 1.5, p.z);
+        float above = p.y - uWaterY;
+        float wetAmt = grotto * (1.0 - smoothstep(0.01, 0.14, above));
+        float sub = grotto * smoothstep(0.02, -0.02, above);
+        albedo *= mix(1.0, 0.50, wetAmt);
+
+        // Velvety moss patch on top of larger emergent boulders
+        float topUp = smoothstep(0.45, 0.85, Ng.y);
+        float moss = ${isGravel ? '0.0' : '1.0'} * grotto * topUp * smoothstep(0.03, 0.14, above) * (1.0 - smoothstep(0.2, 0.65, above)) * smoothstep(0.54, 0.74, blotch);
+        albedo = mix(albedo, vec3(0.10, 0.21, 0.05), moss * 0.8);
+
+        vec3 N = triNormal(tRockNor, p * (1.25 + ${isGravel ? '1.8' : '0.45'}) + vSeed, Ng, ${isGravel ? '0.7' : '1.05'});
+        float rough = mix(0.82, 0.16, wetAmt * (1.0 - sub * 0.35));
+        rough = mix(rough, 0.92, moss);
+
+        vec3 col = shadeCanyon(p, N, Ng, albedo, rough, vAO, vSky, 0.0, wetAmt);
+
+        if (sub > 0.01) {
+          float cVal = caustics(p.xz * 1.55, uTime);
+          float depthFade = exp(-max(0.0, -above) * 0.9);
+          float shadow = sampleSunShadow(p, Ng, max(dot(N, uSunDir), 0.0));
+          col += albedo * vec3(0.45, 0.92, 0.88) * cVal * sub * depthFade * (0.35 + 0.85 * shadow + 0.55 * vSky);
+        }
+
+        if (uDepthPass > 0.5) {
+          gl_FragColor = vec4(col, vViewZ);
+        } else {
+          gl_FragColor = vec4(col, 1.0);
+        }
+      }
+    `,
   });
 }

@@ -1,402 +1,366 @@
+// Slot Canyon — compact hyper-realistic Navajo sandstone & turquoise cave stream diorama.
 import * as THREE from 'three';
 import './style.css';
-import { Canyon } from './canyon/generator';
-import { CameraRig, type CameraMode } from './camera';
-import { CanyonAudio } from './audio';
-import { QUALITY, defaultQuality, pixelRatioFor, type Quality } from './quality';
-import { formatHour, hourFromSlider, phaseName, type SunState } from './sun';
-import { lightAt } from './light/model';
-import { bakeBlend, loadBake } from './light/bake';
-import { createSharedUniforms, createFloorMaterial, createSkyMaterial, createWallMaterial } from './scene/materials';
+import { QUALITY_RES, SlotDiorama, type WallMeshData, type FloorMeshData } from './canyon/diorama';
 import { loadSet } from './scene/textures';
-import { Terrain } from './scene/terrain';
-import { StreamScene } from './scene/stream';
-import { createDust } from './scene/dust';
-import { chooseSources, createSandStreams } from './scene/sandStreams';
-import { CanyonPipeline } from './render/pipeline';
-import { PhotoMode } from './render/photo';
+import { createCanyonUniforms, createFloorMaterial, createWallMaterial } from './scene/materials';
+import { createRockSystem, type RockSystem } from './scene/rocks';
+import { createFoliageSystem, type FoliageSystem } from './scene/foliage';
+import { createWaterSystem, type WaterSystem } from './scene/water';
+import { createSunbeamSystem, type SunbeamSystem } from './scene/sunbeam';
+import { createSkySystem } from './scene/sky';
+import { RenderPipeline, type ToneMode } from './render/pipeline';
+import { CanyonCamera, type ViewId } from './camera';
+import { evaluateSun } from './sun';
+import { defaultQuality, QUALITY_CONFIGS, type QualityTier } from './quality';
+import { CanyonAudio } from './audio';
 
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const host = $<HTMLDivElement>('scene');
-const loading = $<HTMLDivElement>('loading');
-
-function webglAvailable(): boolean {
-  try {
-    const c = document.createElement('canvas');
-    return !!c.getContext('webgl2');
-  } catch { return false; }
+function wallBufferGeo(w: Pick<WallMeshData, 'position' | 'normal' | 'uv' | 'strata' | 'sky' | 'ao' | 'fin' | 'index'>): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(w.position, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(w.normal, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(w.uv, 2));
+  g.setAttribute('aStrata', new THREE.BufferAttribute(w.strata, 1));
+  g.setAttribute('aSky', new THREE.BufferAttribute(w.sky, 1));
+  g.setAttribute('aAO', new THREE.BufferAttribute(w.ao, 1));
+  g.setAttribute('aFin', new THREE.BufferAttribute(w.fin, 1));
+  g.setIndex(new THREE.BufferAttribute(w.index, 1));
+  g.computeBoundingSphere();
+  return g;
 }
 
-function showFallback() {
-  $<HTMLDivElement>('fallback').hidden = false;
-  loading.classList.add('done');
+function floorBufferGeo(f: FloorMeshData): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(f.position, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(f.normal, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(f.uv, 2));
+  g.setAttribute('aSky', new THREE.BufferAttribute(f.sky, 1));
+  g.setAttribute('aAO', new THREE.BufferAttribute(f.ao, 1));
+  g.setAttribute('aWet', new THREE.BufferAttribute(f.wet, 1));
+  g.setIndex(new THREE.BufferAttribute(f.index, 1));
+  g.computeBoundingSphere();
+  return g;
 }
 
-if (!webglAvailable()) showFallback();
-else requestAnimationFrame(() => setTimeout(() => { boot().catch(err => { console.error(err); showFallback(); }); }, 30));
+function init(): void {
+  const container = document.getElementById('scene') as HTMLElement;
+  const loadingEl = document.getElementById('loading') as HTMLElement;
+  const fallbackEl = document.getElementById('fallback') as HTMLElement;
+  const clockEl = document.getElementById('clock') as HTMLElement;
+  const fpsEl = document.getElementById('fps') as HTMLElement;
+  const hintEl = document.getElementById('hint') as HTMLElement;
+  const timeInput = document.getElementById('time') as HTMLInputElement;
+  const timeOut = document.getElementById('time-out') as HTMLOutputElement;
+  const windInput = document.getElementById('wind') as HTMLInputElement;
+  const windOut = document.getElementById('wind-out') as HTMLOutputElement;
+  const panelToggle = document.getElementById('panel-toggle') as HTMLButtonElement;
+  const panelBody = document.getElementById('panel-body') as HTMLElement;
+  const soundBtn = document.getElementById('sound') as HTMLButtonElement;
+  const tonemapBtn = document.getElementById('tonemap') as HTMLButtonElement;
+  const viewButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-view]')];
+  const qualityButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-quality]')];
 
-async function boot() {
   let renderer: THREE.WebGLRenderer;
   try {
-    renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: new URLSearchParams(location.search).has('capture') });
-  } catch { showFallback(); return; }
-  const params = new URLSearchParams(location.search);
-  const reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const coarse = window.matchMedia('(pointer: coarse)').matches;
-  let quality: Quality = (params.get('quality') as Quality) in QUALITY ? (params.get('quality') as Quality) : defaultQuality(window.innerWidth, window.devicePixelRatio, coarse);
+    renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
+    });
+  } catch {
+    loadingEl.hidden = true;
+    fallbackEl.hidden = false;
+    return;
+  }
 
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  // Tone mapping, exposure and display encoding happen in the pipeline's last pass.
-  renderer.toneMapping = THREE.NoToneMapping;
-  renderer.setPixelRatio(pixelRatioFor(quality, window.devicePixelRatio));
-  host.appendChild(renderer.domElement);
-  renderer.domElement.addEventListener('webglcontextlost', e => { e.preventDefault(); showFallback(); });
+  const params = new URLSearchParams(window.location.search);
+  const isMobile = window.innerWidth < 720;
+  let quality: QualityTier =
+    (params.get('quality') as QualityTier) || defaultQuality(isMobile);
+  if (!QUALITY_CONFIGS[quality]) quality = 'medium';
 
-  const canyon = new Canyon({ seed: Number(params.get('seed')) || undefined });
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const diorama = new SlotDiorama();
+  const shared = createCanyonUniforms(diorama.waterY, diorama.streamStart);
+
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, QUALITY_CONFIGS[quality].maxDpr));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.autoClear = false;
+  container.appendChild(renderer.domElement);
+
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(64, 1, 0.05, 900);
-  const shared = createSharedUniforms(canyon.height, canyon.length);
-  const manager = new THREE.LoadingManager();
-  const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  const wallA = loadSet('wallA', aniso, manager), wallB = loadSet('wallB', aniso, manager), sandSet = loadSet('sand', aniso, manager);
-  const bake = await loadBake(canyon.seed, canyon.length, canyon.height).catch(() => null);
-  shared.uHasBake.value = bake ? 1 : 0;
-  shared.uBakeCount.value = bake?.hours.length ?? 1;
-  const wallMaterial = createWallMaterial(wallA, wallB, bake?.walls[0] ?? null, shared);
-  const wallMaterialR = createWallMaterial(wallA, wallB, bake?.walls[1] ?? null, shared);
-  const floorMaterial = createFloorMaterial(sandSet, bake?.floor ?? null, shared);
-
-  const sky = new THREE.Mesh(new THREE.SphereGeometry(400, 32, 16), createSkyMaterial(shared));
-  sky.frustumCulled = false;
-  sky.renderOrder = -1;
-  scene.add(sky);
-
-  // --- geometry --------------------------------------------------------
-  const terrain = new Terrain(canyon, [wallMaterial, wallMaterialR], floorMaterial);
-  scene.add(terrain.group);
-  terrain.setDetail(QUALITY[quality].terrain);
-  const box = new THREE.Box3();
-  for (let z = 0; z <= canyon.length; z += 2) {
-    for (const y of [-1, canyon.height + 2.2]) {
-      const b = canyon.bounds(z, Math.min(y, canyon.height));
-      box.expandByPoint(new THREE.Vector3(b.left - 1.4, y, z));
-      box.expandByPoint(new THREE.Vector3(b.right + 1.4, y, z));
-    }
-  }
-
-  // The narrows: a stream over the floor, river stones, gravel and grass.
-  const stream = new StreamScene(canyon, wallA, bake?.floor ?? null, shared);
-  scene.add(stream.group);
-  stream.setGravel(QUALITY[quality].gravel);
-  for (const m of [wallMaterial, wallMaterialR, floorMaterial]) m.uniforms.uWetStart.value = canyon.wetStart;
-
-  const dust = createDust(canyon, shared, QUALITY.high.dust);
-  scene.add(dust.points);
-  dust.setCount(QUALITY[quality].dust);
-  const sand = createSandStreams(canyon, shared, QUALITY.high.sand);
-  scene.add(sand.points);
-  sand.setCount(QUALITY[quality].sand);
-  const particles = [dust, sand];
-
-  const pipeline = new CanyonPipeline(renderer, shared, { ...QUALITY[quality], samples: 4 });
-  pipeline.water = { scene: stream.waterScene, material: stream.waterMaterial, y: stream.waterY };
-  pipeline.hideInReflection = [dust.points, sand.points];
-
-  // --- light -------------------------------------------------------------
-  const timeInput = $<HTMLInputElement>('time'), windInput = $<HTMLInputElement>('wind'), pathInput = $<HTMLInputElement>('path');
-  let sun: SunState = lightAt(12).sun;
-  let spots: { z: number; x: number; start: number; end: number }[] = [];
-  const sunDir = new THREE.Vector3();
-  let sunDirty = true;
-  let beamDust = 1;
-
-  function updateLight() {
-    const hour = hourFromSlider(Number(timeInput.value) / 1000);
-    const L = lightAt(hour);
-    sun = L.sun;
-    sunDir.set(...sun.direction);
-    const sunColor = new THREE.Color(...sun.color);
-    const el = sun.elevation;
-    shared.uSunDir.value.copy(sunDir);
-    shared.uSunColor.value.setRGB(...L.sunIrr);
-    shared.uSkyZenith.value.setRGB(...L.skyZenith);
-    shared.uSkyHorizon.value.setRGB(...L.skyHorizon);
-    shared.uSunTint.value.copy(sunColor);
-    shared.uSunStrength.value = sun.intensity;
-    const blend = bakeBlend(hour);
-    shared.uBakeBlend.value.set(blend.k0, blend.k1, blend.t);
-    shared.uAmbient.value.setRGB(0.5, 0.2, 0.1).multiplyScalar(0.06 * L.sunIrr[1] + 0.02);
-    // Low sun skims the upper walls; only a high sun drives long shafts through the dust.
-    beamDust = 0.35 + 0.65 * THREE.MathUtils.smoothstep(el, 0.17, 0.85);
-    // Dust in the shade glows faintly with the slot's own bounce light and the sky.
-    const amb = pipeline.volumeUniforms.uAmbientIn.value;
-    amb.setRGB(L.sunIrr[0] * 0.6 + L.skyZenith[0] * 2, L.sunIrr[1] * 0.3 + L.skyZenith[1] * 2, L.sunIrr[2] * 0.15 + L.skyZenith[2] * 2).multiplyScalar(0.0012);
-    for (const p of particles) p.material.uniforms.uAmbient.value.copy(amb).multiplyScalar(0.5);
-    updateWind();
-
-    spots = canyon.beamSpots(sun.direction, 0.5);
-    placeStreams();
-    $('time-out').textContent = `${formatHour(hour)} · ${phaseName(hour)}`;
-    $('clock').textContent = formatHour(hour);
-    nextBeam.disabled = prevBeam.disabled = spots.length === 0;
-    sunDirty = true;
-  }
-
-  // Sand pours through the widest beams, then from ledges near the camera;
-  // the wind decides how many streams are falling.
-  let streamZ = -1e9;
-  function placeStreams() {
-    const v = Number(windInput.value) / 100;
-    const ranked = [...spots].sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, 2);
-    streamZ = camera.position.z;
-    sand.setSources(chooseSources(canyon, ranked.map(s => ({ z: (s.start + s.end) / 2, x: s.x })), streamZ, Math.round(2 + v * 10)));
-  }
-
-  function updateWind() {
-    const v = Number(windInput.value) / 100;
-    if (spots) placeStreams();
-    shared.uWind.value = v;
-    pipeline.volumeUniforms.uDensity.value = (0.00025 + v * 0.0011) * beamDust;
-    dust.material.uniforms.uBright.value = 0.7 + v * 0.6;
-    audio.setWind(v);
-    $('wind-out').textContent = v < 0.08 ? 'Still' : v < 0.4 ? 'Breeze' : v < 0.75 ? 'Gusty' : 'Strong';
-  }
-
-  // --- camera + input -----------------------------------------------------
-  const rig = new CameraRig(camera, canyon, reduceQuery.matches);
-  rig.attach(renderer.domElement);
-  rig.onMove = s => { pathInput.value = String(Math.round((s / rig.length) * 1000)); };
-  const initialZ = Number(params.get('z'));
-  rig.goTo(initialZ ? rig.sForZ(initialZ) : 6, true);
-  if (params.get('tour') === '0') rig.tour = false;
-
+  const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.08, 130);
   const audio = new CanyonAudio();
-  const soundButton = $<HTMLButtonElement>('sound');
-  soundButton.addEventListener('click', async () => {
-    const on = await audio.toggle();
-    soundButton.setAttribute('aria-pressed', String(on));
-    soundButton.querySelector('span')!.textContent = on ? 'Sound on' : 'Sound off';
+
+  const camCtrl = new CanyonCamera(camera, diorama, renderer.domElement, reducedMotion, () => {
+    hintEl.classList.add('fade');
   });
 
-  const tourButton = $<HTMLButtonElement>('tour');
-  function syncTour() {
-    tourButton.setAttribute('aria-pressed', String(rig.tour && !rig.reducedMotion));
-    tourButton.disabled = rig.reducedMotion;
-    tourButton.title = rig.reducedMotion ? 'Off while your system asks for reduced motion' : 'Slowly walk the canyon when idle';
+  // Load real CC0 Poly Haven scanned PBR textures
+  const manager = new THREE.LoadingManager();
+  const aniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
+  const wallA = loadSet('wallA', aniso, manager);
+  const wallB = loadSet('wallB', aniso, manager);
+  const sandTex = loadSet('sand', aniso, manager);
+
+  const wallMat = createWallMaterial(wallA, wallB, shared);
+  const floorMat = createFloorMaterial(sandTex, shared);
+  const sky = createSkySystem(shared);
+  scene.add(sky.mesh);
+
+  const water: WaterSystem = createWaterSystem(diorama, shared);
+  scene.add(water.mesh);
+
+  const canyonGroup = new THREE.Group();
+  scene.add(canyonGroup);
+
+  let rocks: RockSystem | null = null;
+  let foliage: FoliageSystem | null = null;
+  let sunbeam: SunbeamSystem | null = null;
+
+  const pipeline = new RenderPipeline(renderer, {
+    shadowSize: QUALITY_CONFIGS[quality].shadowSize,
+    bloom: QUALITY_CONFIGS[quality].bloom,
+    reflections: QUALITY_CONFIGS[quality].reflections,
+  });
+
+  function rebuildDiorama(tier: QualityTier): void {
+    // Dispose old meshes cleanly
+    while (canyonGroup.children.length) {
+      const child = canyonGroup.children.pop()!;
+      if (child instanceof THREE.Mesh) child.geometry.dispose();
+    }
+    if (rocks) { scene.remove(rocks.group); rocks.dispose(); rocks = null; }
+    if (foliage) { scene.remove(foliage.group); foliage.dispose(); foliage = null; }
+    if (sunbeam) { scene.remove(sunbeam.group); sunbeam.dispose(); sunbeam = null; }
+
+    const res = QUALITY_RES[tier];
+    const cfg = QUALITY_CONFIGS[tier];
+
+    const westMesh = new THREE.Mesh(wallBufferGeo(diorama.buildWall(-1, res)), wallMat);
+    const eastMesh = new THREE.Mesh(wallBufferGeo(diorama.buildWall(1, res)), wallMat);
+    const floorMesh = new THREE.Mesh(floorBufferGeo(diorama.buildFloor(res)), floorMat);
+    const nearCap = new THREE.Mesh(wallBufferGeo(diorama.buildEndWall(false)), wallMat);
+    const farCap = new THREE.Mesh(wallBufferGeo(diorama.buildEndWall(true)), wallMat);
+    canyonGroup.add(westMesh, eastMesh, floorMesh, nearCap, farCap);
+
+    rocks = createRockSystem(diorama, wallB, shared, cfg.density);
+    scene.add(rocks.group);
+
+    foliage = createFoliageSystem(diorama, rocks.emergentBoulders, shared, cfg.density);
+    scene.add(foliage.group);
+
+    sunbeam = createSunbeamSystem(diorama, shared, cfg.density);
+    scene.add(sunbeam.group);
+
+    pipeline.setOptions({
+      bloom: cfg.bloom,
+      reflections: cfg.reflections,
+    });
+    pipeline.invalidateShadows();
+    onResize();
   }
-  tourButton.addEventListener('click', () => { rig.tour = !rig.tour; rig.wake(); syncTour(); });
-  reduceQuery.addEventListener('change', () => {
-    rig.reducedMotion = reduceQuery.matches;
-    if (reduceQuery.matches) rig.tour = false;
-    for (const p of particles) p.material.uniforms.uMotion.value = reduceQuery.matches ? 0.3 : 1;
-    syncTour();
-  });
-  if (reduceQuery.matches) for (const p of particles) p.material.uniforms.uMotion.value = 0.3;
-  syncTour();
 
-  timeInput.addEventListener('input', updateLight);
-  windInput.addEventListener('input', updateWind);
-  pathInput.addEventListener('input', () => { rig.goTo((Number(pathInput.value) / 1000) * rig.length); rig.wake(); });
-  const nextBeam = $<HTMLButtonElement>('next-beam'), prevBeam = $<HTMLButtonElement>('prev-beam');
-  function jumpBeam(dir: 1 | -1) {
-    if (!spots.length) return;
-    const here = rig.s;
-    const targets = spots.map(s => rig.sForZ(s.z) - 2.5);
-    const next = dir > 0 ? targets.find(t => t > here + 1) ?? targets[0] : [...targets].reverse().find(t => t < here - 1) ?? targets[targets.length - 1];
-    rig.goTo(next);
-    rig.wake();
+  let timeOfDay = Number(params.get('t') ?? 0.48);
+  if (Number.isNaN(timeOfDay)) timeOfDay = 0.48;
+  let windLevel = 0.35;
+  let toneMode: ToneMode = 'agx';
+
+  function applySun(): void {
+    const s = evaluateSun(timeOfDay);
+    shared.uSunDir.value.set(...s.dir);
+    shared.uSunColor.value.setRGB(...s.sunColor);
+    shared.uSunStrength.value = s.sunStrength;
+    shared.uSkyZenith.value.setRGB(...s.skyZenith);
+    shared.uSkyHorizon.value.setRGB(...s.skyHorizon);
+    shared.uBounceColor.value.setRGB(...s.bounceColor);
+    shared.uShadowTint.value.setRGB(...s.shadowTint);
+    shared.uBeamStrength.value = s.beamStrength;
+
+    // Position the hero golden sun-pool where the midday ray lands on the pale dry sand floor
+    const bx = diorama.centerX(diorama.beamZ) - s.dir[0] * 1.4;
+    const bz = diorama.beamZ - s.dir[2] * 1.2;
+    const by = diorama.floorY(bx, bz);
+    shared.uBeamPos.value.set(bx, by, bz);
+
+    clockEl.textContent = s.clock;
+    timeOut.textContent = `${s.clock} · ${s.label}`;
+    pipeline.invalidateShadows();
   }
-  nextBeam.addEventListener('click', () => jumpBeam(1));
-  prevBeam.addEventListener('click', () => jumpBeam(-1));
 
-  document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach(b => b.addEventListener('click', () => {
-    rig.setMode(b.dataset.mode as CameraMode);
-    document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
-    $('hint').textContent = rig.mode === 'walk' ? 'Drag to look · Scroll or W/S to walk' : 'Drag to orbit · Scroll to zoom';
-  }));
-
-  const toneButton = $<HTMLButtonElement>('tonemap');
-  toneButton.addEventListener('click', () => {
-    pipeline.toneMapping = pipeline.toneMapping === 'agx' ? 'aces' : 'agx';
-    toneButton.textContent = pipeline.toneMapping === 'agx' ? 'AgX' : 'ACES';
-  });
-
-  function setQuality(q: Quality) {
-    if (q === quality) return;
-    quality = q;
-    document.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach(o => o.setAttribute('aria-pressed', String(o.dataset.quality === q)));
-    terrain.setDetail(QUALITY[q].terrain);
-    dust.setCount(QUALITY[q].dust);
-    sand.setCount(QUALITY[q].sand);
-    stream.setGravel(QUALITY[q].gravel);
-    pipeline.setOptions({ ...QUALITY[q], samples: 4 });
-    resize();
-    sunDirty = true;
+  function applyWind(): void {
+    shared.uWind.value = windLevel;
+    windOut.textContent = windLevel < 0.25 ? 'Calma' : windLevel < 0.65 ? 'Brisa' : 'Ráfaga';
   }
-  document.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach(b => {
-    b.setAttribute('aria-pressed', String(b.dataset.quality === quality));
-    b.addEventListener('click', () => setQuality(b.dataset.quality as Quality));
-  });
 
-  const panelToggle = $<HTMLButtonElement>('panel-toggle'), panelBody = $<HTMLDivElement>('panel-body');
-  panelToggle.addEventListener('click', () => {
-    const open = panelToggle.getAttribute('aria-expanded') !== 'true';
-    panelToggle.setAttribute('aria-expanded', String(open));
-    panelBody.hidden = !open;
-    resize();
-  });
-  if (window.innerWidth < 640 && !params.has('panel')) { panelToggle.setAttribute('aria-expanded', 'false'); panelBody.hidden = true; }
+  function syncViewChips(id: ViewId): void {
+    for (const b of viewButtons) {
+      b.setAttribute('aria-pressed', String(b.dataset.view === id));
+    }
+  }
 
-  // --- sizing ----------------------------------------------------------
-  function resize() {
-    const w = host.clientWidth, h = host.clientHeight;
-    renderer.setPixelRatio(pixelRatioFor(quality, window.devicePixelRatio));
-    renderer.setSize(w, h, false);
+  function syncQualityChips(tier: QualityTier): void {
+    for (const b of qualityButtons) {
+      b.setAttribute('aria-pressed', String(b.dataset.quality === tier));
+    }
+  }
+
+  function onResize(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, QUALITY_CONFIGS[quality].maxDpr);
     camera.aspect = w / Math.max(h, 1);
-    // Wide lens like the classic slot photos: about 16 mm full-frame, wider still on a phone held upright.
-    camera.fov = camera.aspect < 0.8 ? 90 : 72;
     camera.updateProjectionMatrix();
-    pipeline.setSize(w, h);
-    for (const p of particles) p.material.uniforms.uViewportH.value = h * renderer.getPixelRatio();
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(w, h);
+    pipeline.resize(w, h, dpr);
   }
-  new ResizeObserver(resize).observe(host);
-  window.addEventListener('resize', resize);
-  // Re-check the pixel ratio when the window moves between screens or the page zooms.
-  let dprQuery: MediaQueryList | null = null;
-  const watchDpr = () => {
-    dprQuery?.removeEventListener('change', onDpr);
-    dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-    dprQuery.addEventListener('change', onDpr);
-  };
-  function onDpr() { resize(); watchDpr(); }
-  watchDpr();
-  resize();
+  window.addEventListener('resize', onResize);
 
-  // Auto-focus: distance to the rock along the centre of the view.
-  const fwd = new THREE.Vector3();
-  function focusDistance(): number {
-    camera.getWorldDirection(fwd);
-    const p = camera.position;
-    for (let t = 0.3; t < 40; t *= 1.08) {
-      const x = p.x + fwd.x * t, y = p.y + fwd.y * t, z = p.z + fwd.z * t;
-      if (y > canyon.height || z < 0) return Math.max(t, 3);
-      if (y < Math.max(canyon.floorY(z), canyon.wet(z) > 0 ? canyon.waterY : -1e9)) return t;
-      const b = canyon.bounds(z, y);
-      if (x < b.left || x > b.right) return t;
-    }
-    return 40;
-  }
-
-  // --- photo mode ---------------------------------------------------------
-  // Path traces the rock from where you stand; any movement returns to live view.
-  const photoButton = $<HTMLButtonElement>('photo'), photoStatus = $('photo-status');
-  let photo: PhotoMode | null = null;
-  let photoOn = false;
-  const surfaceMaterials = [wallMaterial, wallMaterialR, floorMaterial, sky.material as THREE.ShaderMaterial];
-  async function enterPhoto() {
-    if (photoOn) return;
-    photoOn = true;
-    photoButton.setAttribute('aria-pressed', 'true');
-    photoStatus.hidden = false;
-    photoStatus.textContent = 'Building scene…';
-    try {
-      photo ??= new PhotoMode(renderer);
-      await photo.build(terrain, lightAt(hourFromSlider(Number(timeInput.value) / 1000)), camera, pipeline.focus, pipeline.fNumber);
-    } catch (err) {
-      console.error(err);
-      exitPhoto();
-      photoStatus.hidden = false;
-      photoStatus.textContent = 'Photo mode not supported here';
-      return;
-    }
-    if (!photoOn) return;
-    for (const m of surfaceMaterials) m.colorWrite = false;
-    stream.group.visible = false;
-    pipeline.photo = photo.texture;
-    pipeline.dofEnabled = false;
-    pipeline.reset();
-  }
-  function exitPhoto() {
-    if (!photoOn) return;
-    photoOn = false;
-    photoButton.setAttribute('aria-pressed', 'false');
-    photoStatus.hidden = true;
-    for (const m of surfaceMaterials) m.colorWrite = true;
-    stream.group.visible = true;
-    pipeline.photo = null;
-    pipeline.dofEnabled = true;
-    photo?.dispose();
-  }
-  photoButton.addEventListener('click', () => { if (photoOn) exitPhoto(); else void enterPhoto(); });
-  rig.onInput = () => exitPhoto();
-
-  const hint = $('hint');
-  renderer.domElement.addEventListener('pointerdown', () => hint.classList.add('hidden'), { once: true });
-
-  // --- loop --------------------------------------------------------------
-  const fpsOut = $('fps');
-  let last = performance.now(), acc = 0, frames = 0, fps = 0, time = 0, rendered = 0;
-  updateLight();
-  let frozen = false;
-  function frame(now: number) {
-    if (frozen) return;
-    requestAnimationFrame(frame);
-    const dt = Math.min((now - last) / 1000, 0.1);
-    last = now;
-    acc += dt; frames++;
-    if (acc >= 0.5) { fps = frames / acc; fpsOut.textContent = `${Math.round(fps)} fps`; acc = 0; frames = 0; }
-    // A photo freezes the moment, like a shutter.
-    if (!photoOn) time += dt;
-    shared.uTime.value = time;
-    if (!photoOn) rig.update(dt);
-    shared.uCamPos.value.copy(camera.position);
-    terrain.update(camera.position.z);
-    if (sunDirty) { pipeline.updateSun(scene, sunDir, box); sunDirty = false; }
-    if (photoOn && photo?.ready) {
-      photo.step();
-      photoStatus.textContent = photo.compiling ? 'Compiling…' : `Path tracing · ${photo.samples} samples`;
-    }
-    if (!photoOn) pipeline.focus = focusDistance();
-    if (Math.abs(camera.position.z - streamZ) > 8) placeStreams();
-    for (const p of particles) {
-      p.material.uniforms.uFocus.value = pipeline.focus;
-      p.material.uniforms.uAperture.value = pipeline.cocPixels(camera);
-    }
-    // The water pass (and its mirrored view) only runs with the stream in sight.
-    pipeline.waterActive = !photoOn && camera.position.z > canyon.wetStart - 30;
-    pipeline.render(scene, camera, dt);
-    rendered++;
-    if (rendered === 3) loading.classList.add('done');
-  }
-  requestAnimationFrame(frame);
-
-  // Hooks for the capture script and for poking at the scene from devtools.
-  Object.assign(window, {
-    __canyon: {
-      get ready() { return rendered > 2; },
-      get frames() { return rendered; },
-      get fps() { return fps; },
-      quality: () => quality,
-      setQuality,
-      /** Stop the loop so a capture can be taken from a still canvas. */
-      freeze(on: boolean) { const was = frozen; frozen = on; if (was && !on) { last = performance.now(); requestAnimationFrame(frame); } },
-      setTime(v: number) { timeInput.value = String(Math.round(v * 1000)); updateLight(); pipeline.reset(); },
-      goToZ(z: number) { rig.goTo(rig.sForZ(z), true); pipeline.reset(); },
-      look: (yaw: number, pitch: number) => { rig.setLook(yaw, pitch); pipeline.reset(); },
-      setTour: (on: boolean) => { rig.tour = on; syncTour(); },
-      enterPhoto,
-      exitPhoto,
-      get photoSamples() { return photo?.samples ?? 0; },
-      setMode: (m: CameraMode) => document.querySelector<HTMLButtonElement>(`[data-mode="${m}"]`)?.click(),
-      spots: () => spots,
-      canyon,
-      terrain,
-      stream,
-      renderer,
-      shared,
-      pipeline,
-      scene,
-      camera,
-    },
+  // UI event wiring
+  timeInput.value = String(Math.round(timeOfDay * 1000));
+  timeInput.addEventListener('input', () => {
+    timeOfDay = Number(timeInput.value) / 1000;
+    applySun();
   });
+
+  windInput.value = String(Math.round(windLevel * 100));
+  windInput.addEventListener('input', () => {
+    windLevel = Number(windInput.value) / 100;
+    applyWind();
+  });
+
+  for (const btn of viewButtons) {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.view as ViewId;
+      camCtrl.flyToView(id);
+      syncViewChips(id);
+    });
+  }
+
+  for (const btn of qualityButtons) {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.quality as QualityTier;
+      if (next === quality) return;
+      quality = next;
+      syncQualityChips(quality);
+      rebuildDiorama(quality);
+    });
+  }
+
+  panelToggle.addEventListener('click', () => {
+    const open = panelToggle.getAttribute('aria-expanded') === 'true';
+    panelToggle.setAttribute('aria-expanded', String(!open));
+    panelBody.hidden = open;
+  });
+
+  soundBtn.addEventListener('click', async () => {
+    const on = await audio.toggle();
+    soundBtn.setAttribute('aria-pressed', String(on));
+    const span = soundBtn.querySelector('span');
+    if (span) span.textContent = on ? 'Sonido' : 'Silencio';
+  });
+
+  tonemapBtn.addEventListener('click', () => {
+    toneMode = toneMode === 'agx' ? 'aces' : 'agx';
+    pipeline.setToneMode(toneMode);
+    tonemapBtn.textContent = toneMode === 'agx' ? 'AgX' : 'ACES';
+  });
+
+  // Start collapsed on small screens so the 3D scene stays clean
+  if (isMobile) {
+    panelToggle.setAttribute('aria-expanded', 'false');
+    panelBody.hidden = true;
+  }
+
+  // Build scene & apply initial view / URL overrides
+  rebuildDiorama(quality);
+  syncQualityChips(quality);
+  applySun();
+  applyWind();
+
+  const initialView = (params.get('view') as ViewId) || 'stream';
+  if (['stream', 'beam', 'curves', 'shore'].includes(initialView)) {
+    camCtrl.snapToView(initialView);
+    syncViewChips(initialView);
+  }
+
+  manager.onLoad = () => {
+    loadingEl.classList.add('done');
+    window.setTimeout(() => { loadingEl.hidden = true; }, 450);
+  };
+  // Fallback hide in case textures were cached immediately
+  window.setTimeout(() => {
+    loadingEl.classList.add('done');
+    loadingEl.hidden = true;
+  }, 1800);
+
+  // Animation loop using THREE.Timer (r187 standard)
+  const timer = new THREE.Timer();
+  timer.connect(document);
+  let frameCount = 0;
+  let fpsFrames = 0;
+  let fpsAccum = 0;
+  let lastFps = 60;
+
+  function renderOneFrame(dt: number, elapsed: number): void {
+    shared.uTime.value = elapsed;
+    camCtrl.update(dt);
+    sunbeam?.update(elapsed, windLevel, shared.uSunDir.value, shared.uBeamPos.value, shared.uBeamStrength.value);
+    pipeline.updateShadows(scene, shared, diorama.length * 0.5, diorama.centerX(diorama.length * 0.5));
+    const overlays = sunbeam ? [sunbeam.group] : [];
+    pipeline.render(scene, camera, shared, water, diorama.waterY, overlays);
+    const streamProx = Math.max(0, Math.min(1, (camera.position.z - 10) / 10));
+    audio.update(windLevel, streamProx);
+  }
+
+  renderer.setAnimationLoop(() => {
+    timer.update();
+    const dt = timer.getDelta();
+    const elapsed = timer.getElapsed();
+    renderOneFrame(dt, elapsed);
+
+    frameCount++;
+    fpsFrames++;
+    fpsAccum += dt;
+    if (fpsAccum >= 0.5) {
+      lastFps = Math.round(fpsFrames / fpsAccum);
+      fpsEl.textContent = `${lastFps} fps`;
+      fpsFrames = 0;
+      fpsAccum = 0;
+    }
+  });
+
+  // Inspection API for visual verification & benchmarking
+  (window as unknown as Record<string, unknown>).__CANYON = {
+    setView: (id: ViewId) => {
+      camCtrl.snapToView(id);
+      syncViewChips(id);
+      renderOneFrame(0, shared.uTime.value);
+    },
+    setTime: (t: number) => {
+      timeOfDay = t;
+      timeInput.value = String(Math.round(t * 1000));
+      applySun();
+      renderOneFrame(0, shared.uTime.value);
+    },
+    setQuality: (q: QualityTier) => {
+      quality = q;
+      syncQualityChips(q);
+      rebuildDiorama(q);
+      renderOneFrame(0, shared.uTime.value);
+    },
+    info: () => ({
+      frames: frameCount,
+      fps: lastFps,
+      quality,
+      view: camCtrl.activeView,
+      calls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+      geometries: renderer.info.memory.geometries,
+      textures: renderer.info.memory.textures,
+    }),
+  };
 }
+
+init();

@@ -1,60 +1,91 @@
-// Seeded, platform-independent noise. Integer hashing only, so the same seed
-// gives bit-identical canyons in every browser and in Node.
-
+// Deterministic PRNG and procedural noise utilities (2D/3D fBm, ridged, terraced).
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function hash3(x: number, y: number, z: number, seed: number): number {
-  let h = Math.imul(x | 0, 0x27d4eb2d) ^ Math.imul(y | 0, 0x165667b1) ^ Math.imul(z | 0, 0x1b873593) ^ Math.imul(seed | 0, 0x9e3779b1);
-  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
-  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-  h ^= h >>> 16;
-  return h >>> 0;
+export function hash2(ix: number, iy: number, seed: number): number {
+  let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
 }
 
-const fade = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
-
-function grad2(h: number, x: number, y: number): number {
-  // 8 unit-ish gradient directions
-  switch (h & 7) {
-    case 0: return x + y;
-    case 1: return x - y;
-    case 2: return -x + y;
-    case 3: return -x - y;
-    case 4: return x * 1.41421356;
-    case 5: return -x * 1.41421356;
-    case 6: return y * 1.41421356;
-    default: return -y * 1.41421356;
-  }
+export function hash3(ix: number, iy: number, iz: number, seed: number): number {
+  let n =
+    Math.imul(ix, 374761393) +
+    Math.imul(iy, 668265263) +
+    Math.imul(iz, 2147483647) +
+    Math.imul(seed, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
 }
 
-/** 2D gradient noise in roughly [-1, 1]. */
-export function noise2(x: number, y: number, seed = 0): number {
-  const ix = Math.floor(x), iy = Math.floor(y);
-  const fx = x - ix, fy = y - iy;
-  const u = fade(fx), v = fade(fy);
-  const n00 = grad2(hash3(ix, iy, 0, seed), fx, fy);
-  const n10 = grad2(hash3(ix + 1, iy, 0, seed), fx - 1, fy);
-  const n01 = grad2(hash3(ix, iy + 1, 0, seed), fx, fy - 1);
-  const n11 = grad2(hash3(ix + 1, iy + 1, 0, seed), fx - 1, fy - 1);
-  const a = n00 + (n10 - n00) * u;
-  const b = n01 + (n11 - n01) * u;
-  return (a + (b - a) * v) * 0.7071;
+export function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-/** Fractal sum of noise2, roughly [-1, 1]. */
-export function fbm2(x: number, y: number, seed = 0, octaves = 4): number {
-  let sum = 0, amp = 0.5, freq = 1, norm = 0;
+export function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+export function smoothstep(a: number, b: number, x: number): number {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** 2D smooth value noise in [-1, 1]. */
+export function noise2(x: number, y: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy, seed);
+  const b = hash2(ix + 1, iy, seed);
+  const c = hash2(ix, iy + 1, seed);
+  const d = hash2(ix + 1, iy + 1, seed);
+  return (a + (b - a) * u + (c - a + (a - b - c + d) * u) * v) * 2 - 1;
+}
+
+/** 3D smooth value noise in [-1, 1]. */
+export function noise3(x: number, y: number, z: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fy = y - iy;
+  const fz = z - iz;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fy * fy * (3 - 2 * fy);
+  const w = fz * fz * (3 - 2 * fz);
+  const n000 = hash3(ix, iy, iz, seed);
+  const n100 = hash3(ix + 1, iy, iz, seed);
+  const n010 = hash3(ix, iy + 1, iz, seed);
+  const n110 = hash3(ix + 1, iy + 1, iz, seed);
+  const n001 = hash3(ix, iy, iz + 1, seed);
+  const n101 = hash3(ix + 1, iy, iz + 1, seed);
+  const n011 = hash3(ix, iy + 1, iz + 1, seed);
+  const n111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+  const x00 = lerp(n000, n100, u);
+  const x10 = lerp(n010, n110, u);
+  const x01 = lerp(n001, n101, u);
+  const x11 = lerp(n011, n111, u);
+  return lerp(lerp(x00, x10, v), lerp(x01, x11, v), w) * 2 - 1;
+}
+
+export function fbm2(x: number, y: number, seed: number, octaves = 4): number {
+  let sum = 0;
+  let amp = 0.5;
+  let freq = 1;
+  let norm = 0;
   for (let i = 0; i < octaves; i++) {
-    sum += noise2(x * freq + i * 17.31, y * freq - i * 9.77, seed + i * 101) * amp;
+    sum += amp * noise2(x * freq, y * freq, seed + i * 97);
     norm += amp;
     amp *= 0.5;
     freq *= 2.03;
@@ -62,9 +93,44 @@ export function fbm2(x: number, y: number, seed = 0, octaves = 4): number {
   return sum / norm;
 }
 
-export const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
-export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-export const smoothstep = (e0: number, e1: number, x: number) => {
-  const t = clamp((x - e0) / (e1 - e0), 0, 1);
-  return t * t * (3 - 2 * t);
-};
+export function fbm3(x: number, y: number, z: number, seed: number, octaves = 4): number {
+  let sum = 0;
+  let amp = 0.5;
+  let freq = 1;
+  let norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += amp * noise3(x * freq, y * freq, z * freq, seed + i * 131);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.02;
+  }
+  return sum / norm;
+}
+
+/** Sharp ridged multifractal in [0, 1] for eroded sandstone fins and rock fractures. */
+export function ridged2(x: number, y: number, seed: number, octaves = 4): number {
+  let sum = 0;
+  let amp = 0.55;
+  let freq = 1;
+  let norm = 0;
+  let weight = 1;
+  for (let i = 0; i < octaves; i++) {
+    let n = 1 - Math.abs(noise2(x * freq, y * freq, seed + i * 71));
+    n = n * n * weight;
+    weight = clamp(n * 1.8, 0.2, 1.0);
+    sum += n * amp;
+    norm += amp;
+    amp *= 0.48;
+    freq *= 2.07;
+  }
+  return sum / norm;
+}
+
+/** Smoothly terraced step function for sedimentary bedding ledges. */
+export function terrace(v: number, steps: number, sharpness = 0.35): number {
+  const s = v * steps;
+  const i = Math.floor(s);
+  const f = s - i;
+  const t = smoothstep(0.5 - sharpness, 0.5 + sharpness, f);
+  return (i + t) / steps;
+}
